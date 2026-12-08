@@ -28,6 +28,7 @@ LOG = logging.getLogger("git-tg-news")
 BEIJING = timezone(timedelta(hours=8))
 KEEP_SECONDS = 7 * 24 * 3600
 MAX_RECORDS = 5000
+DEFAULT_MAX_MESSAGES_PER_RUN = 5
 MAX_FEED_BYTES = 5 * 1024 * 1024
 TIMEOUT = (5, 12)
 ATTEMPTS = 3
@@ -131,7 +132,10 @@ def read_config(path):
         raise ValueError("max_age_hours 必须是 1–168 的整数")
     if type(backfill) is not int or not 0 <= backfill <= age * 60:
         raise ValueError("initial_backfill_minutes 必须在 0 到 max_age_hours × 60 之间")
-    return feeds, make_matcher(words), backfill, age
+    limit = config.get("max_messages_per_run", DEFAULT_MAX_MESSAGES_PER_RUN)
+    if type(limit) is not int or not 1 <= limit <= 20:
+        raise ValueError("max_messages_per_run 必须是 1–20 的整数")
+    return feeds, make_matcher(words), backfill, age, limit
 
 
 def retry_after(raw):
@@ -145,13 +149,16 @@ def retry_after(raw):
 
 
 def fetch_feed(feed):
+    empty = False
     for index, url in enumerate((feed.url, *feed.fallback_urls)):
         if index:
             LOG.info("%s｜尝试备用 RSS", feed.name)
         articles = fetch_feed_url(feed, url)
-        if articles is not None:
+        if articles:
             return articles
-    return None
+        if articles is not None:
+            empty = True
+    return [] if empty else None
 
 
 def fetch_feed_url(feed, url):
@@ -428,7 +435,7 @@ def diagnose_telegram(args, token, chat_id):
 
 
 def run(args, token, chat_id):
-    feeds, matches, backfill, age = read_config(args.config)
+    feeds, matches, backfill, age, limit = read_config(args.config)
     now = int(time.time())
     state = read_state(args.state)
     original = json.dumps(state, sort_keys=True)
@@ -436,11 +443,13 @@ def run(args, token, chat_id):
     seen = {key for record in state["records"] for key in record["keys"]}
     candidates = []
     available = 0
+    failed_sources = []
 
     # 独立请求并行执行，单源故障不会妨碍其他源。
     with ThreadPoolExecutor(max_workers=min(4, len(feeds))) as executor:
-        for feed, articles in zip(feeds, executor.map(fetch_feed, feeds)):
+        for index, (feed, articles) in enumerate(zip(feeds, executor.map(fetch_feed, feeds)), start=1):
             if articles is None:
+                failed_sources.append(str(index))
                 continue
             available += 1
             identity = digest(feed.url)
@@ -457,6 +466,9 @@ def run(args, token, chat_id):
                 if matches.search(normalize(article.title + " " + article.summary)):
                     candidates.append(article)
 
+    if failed_sources:
+        LOG.warning("订阅源读取失败｜配置序号 %s", "、".join(failed_sources),
+                    extra={"public_summary": True})
     if not args.dry_run and json.dumps(state, sort_keys=True) != original:
         save_state(args.state, state)
     published_count, failed_count = 0, 0
@@ -472,6 +484,11 @@ def run(args, token, chat_id):
                 seen.update(keys)
                 published_count += 1
                 continue
+
+            if published_count >= limit:
+                LOG.info("已达到每轮推送上限 %d｜剩余消息将在后续轮次重新筛选", limit,
+                         extra={"public_summary": True})
+                break
 
             delay = next_send - time.monotonic()
             if delay > 0:
@@ -500,7 +517,7 @@ def run(args, token, chat_id):
 
     LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜推送异常 %d｜状态记录 %d",
              available, len(feeds), "预览" if args.dry_run else "已推送",
-             published_count, failed_count, len(state["records"]))
+             published_count, failed_count, len(state["records"]), extra={"public_summary": True})
     return 1 if not available or failed_count else 0
 
 
@@ -513,15 +530,15 @@ def main():
     mode.add_argument("--find-chat", action="store_true", help="在本地核对目标群发送的测试命令，获取群 ID")
     mode.add_argument("--check-telegram", action="store_true", help="只读检查 Bot、目标群和发言权限")
     mode.add_argument("--test-telegram", action="store_true", help="向配置的 Telegram 群发送一条测试消息")
-    parser.add_argument("--summaries-only", action="store_true", help="邮件以外的公开运行日志仅显示汇总")
+    parser.add_argument("--summaries-only", action="store_true", help="公开运行仅显示汇总和脱敏诊断")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     if args.summaries_only:
-        LOG.addFilter(lambda record: isinstance(record.msg, str) and record.msg.startswith("本轮结束｜"))
+        LOG.addFilter(lambda record: getattr(record, "public_summary", False))
     on_actions = os.environ.get("GITHUB_ACTIONS") == "true"
     if args.find_chat and on_actions:
-        LOG.error("--find-chat 只可在本地终端使用")
+        LOG.error("--find-chat 只可在本地终端使用", extra={"public_summary": True})
         return 2
     if not on_actions and not args.dry_run:
         load_dotenv(ROOT / ".env", override=False, encoding="utf-8-sig")
@@ -529,10 +546,10 @@ def main():
     CHAT_ID = os.environ.get("CHAT_ID")
     token, chat_id = (BOT_TOKEN or "").strip(), (CHAT_ID or "").strip()
     if not args.dry_run and not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
-        LOG.error("BOT_TOKEN 缺失或格式有误")
+        LOG.error("BOT_TOKEN 缺失或格式有误", extra={"public_summary": True})
         return 2
     if not (args.dry_run or args.find_chat) and not re.fullmatch(r"-?[0-9]+|@[A-Za-z0-9_]+", chat_id):
-        LOG.error("CHAT_ID 缺失或格式有误")
+        LOG.error("CHAT_ID 缺失或格式有误", extra={"public_summary": True})
         return 2
     try:
         if args.find_chat or args.check_telegram or args.test_telegram:
@@ -543,10 +560,13 @@ def main():
         LOG.error("%s", error)
         return 1
     except (OSError, ValueError) as error:
-        LOG.error("运行中止｜%s", str(error).replace(token, "[已隐藏]") if token else str(error))
+        if args.summaries_only:
+            LOG.error("读取配置或状态失败｜%s", type(error).__name__, extra={"public_summary": True})
+        else:
+            LOG.error("运行中止｜%s", str(error).replace(token, "[已隐藏]") if token else str(error))
         return 2
     except Exception as error:
-        LOG.error("未预期的错误｜%s", type(error).__name__)
+        LOG.error("未预期的错误｜%s", type(error).__name__, extra={"public_summary": True})
         return 2
 
 

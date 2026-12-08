@@ -1,7 +1,7 @@
 name: Git-TG.NEWS
 on:
   schedule:
-    - cron: '3-59/10 * * * *'
+    - cron: '3,13,23,33,43,53 * * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -97,7 +97,8 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-        run: python news.py --summaries-only --config "$RUNNER_TEMP/news-private/data/config.json" --state "$RUNNER_TEMP/news-private/sent_ids.json"
+        # Leave time in the job for saving private state after a collector timeout.
+        run: timeout --kill-after=10s 5m python news.py --summaries-only --config "$RUNNER_TEMP/news-private/data/config.json" --state "$RUNNER_TEMP/news-private/sent_ids.json"
 
       - name: Save private delivery state
         if: always() && steps.restore.outcome == 'success' && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure')
