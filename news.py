@@ -13,7 +13,7 @@ import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -28,6 +28,9 @@ LOG = logging.getLogger("git-tg-news")
 BEIJING = timezone(timedelta(hours=8))
 KEEP_SECONDS = 7 * 24 * 3600
 MAX_RECORDS = 5000
+MAX_STATE_BYTES = 2 * 1024 * 1024
+MAX_RECORD_KEYS = 16
+MATCH_TITLE_WINDOW = 6 * 3600
 DEFAULT_MAX_MESSAGES_PER_RUN = 5
 MAX_FEED_BYTES = 5 * 1024 * 1024
 TIMEOUT = (5, 12)
@@ -54,6 +57,22 @@ class Article:
     has_article_link: bool = True
 
 
+@dataclass
+class NewsGroup:
+    first: Article
+    keys: set[str]
+    headlines: dict[str, list[int]]
+    sources: set[str] = field(default_factory=set)
+    keywords: set[str] = field(default_factory=set)
+
+    def absorb(self, other):
+        self.keys.update(other.keys)
+        for headline, times in other.headlines.items():
+            self.headlines.setdefault(headline, []).extend(times)
+        self.sources.update(other.sources)
+        self.keywords.update(other.keywords)
+
+
 class DeliveryError(RuntimeError):
     def __init__(self, message, *, uncertain=False, stop=False):
         super().__init__(message)
@@ -70,10 +89,10 @@ def normalize(value):
 
 
 def make_matcher(words):
-    patterns = []
-    for word in words:
-        word = normalize(word)
-        if not word:
+    patterns = {}
+    for display in map(plain, words):
+        word = normalize(display)
+        if not word or word in patterns:
             continue
         pattern = re.escape(word)
         # ASCII 边界允许“美国CPI公布”，防止 FED 误匹配 feed。
@@ -81,10 +100,10 @@ def make_matcher(words):
             pattern = r"(?<![a-z0-9_])" + pattern
         if word[-1].isascii() and word[-1].isalnum():
             pattern += r"(?![a-z0-9_])"
-        patterns.append(pattern)
+        patterns[word] = (display, re.compile(pattern))
     if not patterns:
         raise ValueError("keywords 至少需要一个非空关键词")
-    return re.compile("|".join(patterns))
+    return tuple(patterns.values())
 
 
 def web_url(url):
@@ -245,6 +264,34 @@ def article_keys(article):
     return [digest("url:" + url), title_key]
 
 
+def headline_key(article):
+    title = normalize(article.title).rstrip("。.!！?？ ")
+    return digest("headline:" + title) if len(title) >= 8 else None
+
+
+def recent_headline(headlines, headline, published):
+    return any(abs(published - timestamp) <= MATCH_TITLE_WINDOW for timestamp in headlines.get(headline, ()))
+
+
+def group_news(candidates):
+    groups = []
+    for article, keywords in candidates:
+        keys, headline = set(article_keys(article)), headline_key(article)
+        headlines = {headline: [article.published]} if headline else {}
+        item = NewsGroup(article, keys, headlines, {article.source}, keywords)
+        matches = [group for group in groups if keys & group.keys
+                   or recent_headline(group.headlines, headline, article.published)]
+        if not matches:
+            groups.append(item)
+            continue
+        first = matches[0]
+        first.absorb(item)
+        for other in matches[1:]:
+            first.absorb(other)
+            groups.remove(other)
+    return groups
+
+
 @contextmanager
 def state_lock(path):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -265,7 +312,7 @@ def state_lock(path):
 def read_state(path):
     if not path.exists():
         return {"version": 1, "feeds": {}, "records": []}
-    if path.stat().st_size > 2 * 1024 * 1024:
+    if path.stat().st_size > MAX_STATE_BYTES:
         raise ValueError("状态文件超过 2 MiB，请检查文件")
     with path.open(encoding="utf-8") as f:
         state = json.load(f)
@@ -278,16 +325,28 @@ def read_state(path):
         raise ValueError("状态文件的源记录无效")
     for record in records:
         if (not isinstance(record, dict) or type(record.get("at")) is not int
-                or not isinstance(record.get("keys"), list) or not 1 <= len(record["keys"]) <= 2
+                or not isinstance(record.get("keys"), list) or not 1 <= len(record["keys"]) <= MAX_RECORD_KEYS
                 or not all(isinstance(k, str) and DIGEST.fullmatch(k) for k in record["keys"])
                 or record.get("status") not in ("sent", "uncertain")):
             raise ValueError("状态文件的推送记录无效，已停止推送以避免重复")
+        if "headline" in record and (not isinstance(record["headline"], str)
+                                     or not DIGEST.fullmatch(record["headline"])
+                                     or type(record.get("published")) is not int):
+            raise ValueError("状态文件的标题指纹无效")
     return state
 
 
 def prune(state, now):
     current = (record for record in state["records"] if record["at"] >= now - KEEP_SECONDS)
-    state["records"] = sorted(current, key=lambda record: record["at"])[-MAX_RECORDS:]
+    records = sorted(current, key=lambda record: record["at"])[-MAX_RECORDS:]
+    # Reserve room for metadata and keep the stored file below the read limit.
+    budget = MAX_STATE_BYTES - len(json.dumps(state["feeds"], ensure_ascii=True)) - 256
+    for index in range(len(records) - 1, -1, -1):
+        budget -= len(records[index]["keys"]) * 67 + 180
+        if budget < 0:
+            records = records[index + 1:]
+            break
+    state["records"] = records
 
 
 def save_state(path, state):
@@ -305,14 +364,14 @@ def save_state(path, state):
         Path(temp).unlink(missing_ok=True)
 
 
-def telegram_text(article):
+def telegram_text(group, matcher):
+    article = group.first
     when = datetime.fromtimestamp(article.published, BEIJING).strftime("%Y-%m-%d %H:%M:%S（北京时间）")
     label = "原文" if article.has_article_link else "来源栏目"
-    return f"{article.source}\n{article.title[:500]}\n发布时间 {when}\n{label} {article.link}"
-
-
-def send_telegram(session, token, chat_id, article):
-    send_telegram_text(session, token, chat_id, telegram_text(article))
+    keywords = "、".join(word for word, _ in matcher if word in group.keywords)[:500]
+    repeats = len(group.sources) - 1
+    return (f"{article.source}\n{article.title[:500]}\n发布时间 {when}\n{label} {article.link}"
+            f"\n关键词 {keywords}｜重复次数 {repeats}")
 
 
 def send_telegram_text(session, token, chat_id, text):
@@ -441,13 +500,23 @@ def run(args, token, chat_id):
     original = json.dumps(state, sort_keys=True)
     prune(state, now)
     seen = {key for record in state["records"] for key in record["keys"]}
+    delivered_headlines = {}
+    for record in state["records"]:
+        if record.get("headline"):
+            delivered_headlines.setdefault(record["headline"], []).append(record["published"])
     candidates = []
     available = 0
     failed_sources = []
 
-    # 独立请求并行执行，单源故障不会妨碍其他源。
+    # 按实际收到各源响应的顺序收集，完成时间相同时按配置顺序。
+    def receive(item):
+        index, feed = item
+        articles = fetch_feed(feed)
+        return time.monotonic(), index, feed, articles
+
     with ThreadPoolExecutor(max_workers=min(4, len(feeds))) as executor:
-        for index, (feed, articles) in enumerate(zip(feeds, executor.map(fetch_feed, feeds)), start=1):
+        responses = sorted(executor.map(receive, enumerate(feeds, start=1)), key=lambda row: row[:2])
+        for _, index, feed, articles in responses:
             if articles is None:
                 failed_sources.append(str(index))
                 continue
@@ -463,26 +532,30 @@ def run(args, token, chat_id):
             for article in articles:
                 if not floor <= article.published <= now + 3600:
                     continue
-                if matches.search(normalize(article.title + " " + article.summary)):
-                    candidates.append(article)
+                text = normalize(article.title + " " + article.summary)
+                keywords = {word for word, pattern in matches if pattern.search(text)}
+                if keywords:
+                    candidates.append((article, keywords))
 
     if failed_sources:
         LOG.warning("订阅源读取失败｜配置序号 %s", "、".join(failed_sources),
                     extra={"public_summary": True})
     if not args.dry_run and json.dumps(state, sort_keys=True) != original:
         save_state(args.state, state)
-    published_count, failed_count = 0, 0
+    published_count, failed_count, repeats = 0, 0, 0
     next_send = 0.0
     with requests.Session() as session:
-        for article in sorted(candidates, key=lambda a: a.published):
-            keys = article_keys(article)
-            if seen.intersection(keys):
-                seen.update(keys)
+        groups = group_news(candidates)
+        for group in sorted(groups, key=lambda g: g.first.published):
+            article = group.first
+            if seen & group.keys or any(recent_headline(delivered_headlines, key, stamp)
+                                        for key, stamps in group.headlines.items() for stamp in stamps):
                 continue
+            message = telegram_text(group, matches)
             if args.dry_run:
-                LOG.info("预览｜%s", telegram_text(article).replace("\n", "｜"))
-                seen.update(keys)
+                LOG.info("预览｜%s", message.replace("\n", "｜"))
                 published_count += 1
+                repeats += len(group.sources) - 1
                 continue
 
             if published_count >= limit:
@@ -493,12 +566,17 @@ def run(args, token, chat_id):
             delay = next_send - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
-            record = {"keys": keys, "at": int(time.time()), "status": "uncertain"}
+            primary_keys = article_keys(article)
+            keys = primary_keys + sorted(group.keys.difference(primary_keys))
+            record = {"keys": keys[:MAX_RECORD_KEYS], "at": int(time.time()), "status": "uncertain"}
+            headline = headline_key(article)
+            if headline:
+                record.update(headline=headline, published=article.published)
             # 发送前先落盘。进程中断后优先避免二次发送同一条消息。
             state["records"].append(record)
             save_state(args.state, state)
             try:
-                send_telegram(session, token, chat_id, article)
+                send_telegram_text(session, token, chat_id, message)
             except DeliveryError as error:
                 if not error.uncertain:
                     state["records"].remove(record)
@@ -510,14 +588,14 @@ def run(args, token, chat_id):
             else:
                 record["status"] = "sent"
                 save_state(args.state, state)
-                seen.update(keys)
                 next_send = time.monotonic() + 1.0
                 published_count += 1
+                repeats += len(group.sources) - 1
                 LOG.info("已推送｜%s｜%s", article.source, article.title[:140])
 
-    LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜推送异常 %d｜状态记录 %d",
+    LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜合并跨源重复 %d｜推送异常 %d｜状态记录 %d",
              available, len(feeds), "预览" if args.dry_run else "已推送",
-             published_count, failed_count, len(state["records"]), extra={"public_summary": True})
+             published_count, repeats, failed_count, len(state["records"]), extra={"public_summary": True})
     return 1 if not available or failed_count else 0
 
 
