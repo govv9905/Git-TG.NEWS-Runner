@@ -1,7 +1,7 @@
 name: Git-TG.NEWS
 on:
   schedule:
-    - cron: '3,13,23,33,43,53 * * * *'
+    - cron: '4,14,24,34,44,54 * * * *'
   workflow_dispatch:
     inputs:
       mode:
