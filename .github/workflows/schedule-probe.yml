@@ -1,0 +1,16 @@
+name: GitHub schedule diagnostic
+on:
+  schedule:
+    - cron: '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/schedule-probe.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Confirm trigger
+        run: echo "$GITHUB_EVENT_NAME"
