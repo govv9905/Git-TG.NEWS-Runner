@@ -29,6 +29,9 @@ BEIJING = timezone(timedelta(hours=8))
 KEEP_SECONDS = 7 * 24 * 3600
 MAX_RECORDS = 5000
 MAX_STATE_BYTES = 2 * 1024 * 1024
+TELEGRAM_DELETE_WINDOW = 48 * 3600
+TELEGRAM_DELETE_BATCH = 100
+TELEGRAM_DELETE_PER_RUN = 300
 MAX_RECORD_KEYS = 16
 MATCH_TITLE_WINDOW = 6 * 3600
 DEFAULT_MAX_MESSAGES_PER_RUN = 5
@@ -154,7 +157,10 @@ def read_config(path):
     limit = config.get("max_messages_per_run", DEFAULT_MAX_MESSAGES_PER_RUN)
     if type(limit) is not int or not 1 <= limit <= 20:
         raise ValueError("max_messages_per_run 必须是 1–20 的整数")
-    return feeds, make_matcher(words), backfill, age, limit
+    retention = config.get("telegram_retention_hours", 0)
+    if type(retention) is not int or not 0 <= retention <= 47:
+        raise ValueError("telegram_retention_hours 必须是 0–47 的整数，0 表示关闭")
+    return feeds, make_matcher(words), backfill, age, limit, retention
 
 
 def retry_after(raw):
@@ -333,14 +339,21 @@ def read_state(path):
                                      or not DIGEST.fullmatch(record["headline"])
                                      or type(record.get("published")) is not int):
             raise ValueError("状态文件的标题指纹无效")
+    queue = state.get("telegram_cleanup", [])
+    if not isinstance(queue, list) or not all(valid_cleanup_receipt(item) for item in queue):
+        raise ValueError("Telegram 清理队列无效")
     return state
 
 
 def prune(state, now):
+    if "telegram_cleanup" in state:
+        state["telegram_cleanup"] = [item for item in state["telegram_cleanup"]
+                                     if -300 <= now - item["sent_at"] < TELEGRAM_DELETE_WINDOW]
     current = (record for record in state["records"] if record["at"] >= now - KEEP_SECONDS)
     records = sorted(current, key=lambda record: record["at"])[-MAX_RECORDS:]
     # Reserve room for metadata and keep the stored file below the read limit.
     budget = MAX_STATE_BYTES - len(json.dumps(state["feeds"], ensure_ascii=True)) - 256
+    budget -= len(json.dumps(state.get("telegram_cleanup", []), ensure_ascii=True))
     for index in range(len(records) - 1, -1, -1):
         budget -= len(records[index]["keys"]) * 67 + 180
         if budget < 0:
@@ -391,7 +404,7 @@ def send_telegram_text(session, token, chat_id, text):
                 if not isinstance(payload, dict):
                     payload = {}
                 if status == 200 and payload.get("ok") is True:
-                    return
+                    return payload.get("result")
                 if status == 429 or payload.get("error_code") == 429:
                     params = payload.get("parameters")
                     raw = params.get("retry_after") if isinstance(params, dict) else None
@@ -433,6 +446,76 @@ def telegram_query(session, token, method, params=None):
     if not isinstance(payload, dict) or payload.get("ok") is not True or "result" not in payload:
         raise DeliveryError(f"Telegram {method} 未返回有效结果")
     return payload["result"]
+
+
+def valid_cleanup_receipt(item):
+    fields = {"bot_id", "chat_id", "message_id", "sent_at"}
+    return (isinstance(item, dict) and item.keys() == fields
+            and all(type(value) is int and abs(value) < 2 ** 63 for value in item.values())
+            and item["bot_id"] > 0 and item["chat_id"] < 0
+            and item["message_id"] > 0 and item["sent_at"] > 0)
+
+
+def remember_own_news(state, token, target_chat, sent):
+    if not isinstance(sent, dict):
+        return False
+    sender, chat = sent.get("from"), sent.get("chat")
+    if (not isinstance(sender, dict) or sender.get("is_bot") is not True
+            or not isinstance(chat, dict) or chat.get("type") not in ("group", "supergroup")):
+        return False
+    if target_chat.startswith("@"):
+        if ("@" + str(chat.get("username", ""))).casefold() != target_chat.casefold():
+            return False
+    elif str(chat.get("id")) != target_chat:
+        return False
+    receipt = {"bot_id": sender.get("id"), "chat_id": chat.get("id"),
+               "message_id": sent.get("message_id"), "sent_at": sent.get("date")}
+    if (not valid_cleanup_receipt(receipt) or str(receipt["bot_id"]) != token.partition(":")[0]
+            or receipt["sent_at"] > int(time.time()) + 300):
+        return False
+    state.setdefault("telegram_cleanup", []).append(receipt)
+    return True
+
+
+def delete_own_news(session, token, target_chat, state, now, retention_hours):
+    if retention_hours == 0:
+        return True
+    bot_id = int(token.partition(":")[0])
+    queue = state.get("telegram_cleanup", [])
+    eligible = [item for item in queue if item["bot_id"] == bot_id
+                and retention_hours * 3600 <= now - item["sent_at"] < TELEGRAM_DELETE_WINDOW]
+    if not eligible:
+        return True
+
+    processed = set()
+    completed = True
+    try:
+        if target_chat.startswith("@"):
+            chat = telegram_query(session, token, "getChat", {"chat_id": target_chat})
+            if not isinstance(chat, dict) or type(chat.get("id")) is not int:
+                raise DeliveryError("无法确认 Telegram 清理目标")
+            chat_id = chat["id"]
+        else:
+            chat_id = int(target_chat)
+        own_due = sorted((item for item in eligible if item["chat_id"] == chat_id),
+                         key=lambda item: item["sent_at"])
+        message_ids = list(dict.fromkeys(item["message_id"] for item in own_due))[:TELEGRAM_DELETE_PER_RUN]
+        for start in range(0, len(message_ids), TELEGRAM_DELETE_BATCH):
+            batch = message_ids[start:start + TELEGRAM_DELETE_BATCH]
+            result = telegram_query(session, token, "deleteMessages",
+                                    {"chat_id": chat_id, "message_ids": batch})
+            if result is not True:
+                raise DeliveryError("Telegram 未确认清理请求")
+            processed.update(batch)
+    except DeliveryError:
+        completed = False
+        LOG.warning("群清理失败｜未确认的消息留待下轮重试", extra={"public_summary": True})
+
+    if processed:
+        state["telegram_cleanup"] = [item for item in queue if not (
+            item["bot_id"] == bot_id and item["chat_id"] == chat_id and item["message_id"] in processed)]
+        LOG.info("群清理｜已处理机器人消息 %d 条", len(processed), extra={"public_summary": True})
+    return completed
 
 
 def discover_group(session, token, username):
@@ -494,11 +577,21 @@ def diagnose_telegram(args, token, chat_id):
 
 
 def run(args, token, chat_id):
-    feeds, matches, backfill, age, limit = read_config(args.config)
+    feeds, matches, backfill, age, limit, retention = read_config(args.config)
     now = int(time.time())
     state = read_state(args.state)
     original = json.dumps(state, sort_keys=True)
+    queued_before = len(state.get("telegram_cleanup", []))
     prune(state, now)
+    cleanup_ok = True
+    if not args.dry_run and retention:
+        dropped = queued_before - len(state.get("telegram_cleanup", []))
+        if dropped:
+            LOG.warning("群清理｜%d 条记录已超出 Telegram 删除时限", dropped,
+                        extra={"public_summary": True})
+        if state.get("telegram_cleanup"):
+            with requests.Session() as cleanup_session:
+                cleanup_ok = delete_own_news(cleanup_session, token, chat_id, state, now, retention)
     seen = {key for record in state["records"] for key in record["keys"]}
     delivered_headlines = {}
     for record in state["records"]:
@@ -576,7 +669,7 @@ def run(args, token, chat_id):
             state["records"].append(record)
             save_state(args.state, state)
             try:
-                send_telegram_text(session, token, chat_id, message)
+                sent = send_telegram_text(session, token, chat_id, message)
             except DeliveryError as error:
                 if not error.uncertain:
                     state["records"].remove(record)
@@ -587,6 +680,9 @@ def run(args, token, chat_id):
                     break
             else:
                 record["status"] = "sent"
+                if retention and not remember_own_news(state, token, chat_id, sent):
+                    LOG.warning("群清理｜无法验证本条消息的发送者或消息 ID",
+                                extra={"public_summary": True})
                 save_state(args.state, state)
                 next_send = time.monotonic() + 1.0
                 published_count += 1
@@ -596,7 +692,7 @@ def run(args, token, chat_id):
     LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜合并跨源重复 %d｜推送异常 %d｜状态记录 %d",
              available, len(feeds), "预览" if args.dry_run else "已推送",
              published_count, repeats, failed_count, len(state["records"]), extra={"public_summary": True})
-    return 1 if not available or failed_count else 0
+    return 1 if not available or failed_count or not cleanup_ok else 0
 
 
 def main():
