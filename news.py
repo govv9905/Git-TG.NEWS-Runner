@@ -34,6 +34,33 @@ TELEGRAM_DELETE_BATCH = 100
 TELEGRAM_DELETE_PER_RUN = 300
 MAX_RECORD_KEYS = 16
 MATCH_TITLE_WINDOW = 6 * 3600
+MATCH_BODY_WINDOW = 3600
+MIN_BODY_CHARS = 32
+MAX_BODY_CHARS = 650
+BODY_LABEL = re.compile(r"^(?:【(?:快讯|消息|速报|要闻)】|\[(?:快讯|消息|速报|要闻)\])\s*")
+SOURCE_SUFFIX = re.compile(r"(?:电报|新闻|快讯|资讯)$")
+SOURCE_LEAD = re.compile(r"^(?:\s*[:：,，]\s*|\s*(?:\d{1,2}月\d{1,2}日\s*)?(?:报道|消息|电|讯)\s*[:,：，]\s*)")
+BODY_FOOTER = re.compile(
+    r"(?:[。.!！]\s*|\s+)(?:本文仅供参考[,，]不构成投资建议|点击阅读原文|阅读原文|"
+    r"原文链接\s*[:：]\s*https?://\S+)[。.!！]?$"
+)
+BODY_SEPARATORS = re.compile(r"""[\s，,。；;:：、“”"‘’]+""")
+FACT_NUMBER = re.compile(
+    r"[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:/\d+(?:\.\d+)?)?"
+    r"(?:\s*(?:%|万亿|亿美元|万元|美元|美分|人民币|港元|欧元|日元|亿元|亿|万|"
+    r"个百分点|基点|bps?|倍|月|日|年|小时))?"
+)
+FACT_DIRECTION = (
+    ("rise", re.compile(r"上涨|上扬|攀升|走高|升至|拉升|回升|涨幅")),
+    ("fall", re.compile(r"下跌|走低|回落|跌至|跳水|下挫|跌幅")),
+    ("raise", re.compile(r"上调|加息|调高")),
+    ("cut", re.compile(r"下调|降息|调低")),
+    ("inflow", re.compile(r"流入|增持")),
+    ("outflow", re.compile(r"流出|减持")),
+    ("break_above", re.compile(r"升破|突破")),
+    ("break_below", re.compile(r"跌破|失守")),
+)
+FACT_WARNING = re.compile(r"否认|辟谣|澄清|更正|修正|撤回|取消|暂停|停止|反转|尚未|仍未|未能|未获|未确认|不实|暂无|不会|不再|否决|推迟|延后")
 DEFAULT_MAX_MESSAGES_PER_RUN = 5
 MAX_FEED_BYTES = 5 * 1024 * 1024
 TIMEOUT = (5, 12)
@@ -60,6 +87,12 @@ class Article:
     has_article_link: bool = True
 
 
+@dataclass(frozen=True)
+class ShortNewsBody:
+    text: str
+    receipt: dict
+
+
 @dataclass
 class NewsGroup:
     first: Article
@@ -67,6 +100,8 @@ class NewsGroup:
     headlines: dict[str, list[int]]
     sources: set[str] = field(default_factory=set)
     keywords: set[str] = field(default_factory=set)
+    body: ShortNewsBody | None = None
+    body_repeats: int = 0
 
     def absorb(self, other):
         self.keys.update(other.keys)
@@ -74,6 +109,7 @@ class NewsGroup:
             self.headlines.setdefault(headline, []).extend(times)
         self.sources.update(other.sources)
         self.keywords.update(other.keywords)
+        self.body_repeats += other.body_repeats
 
 
 class DeliveryError(RuntimeError):
@@ -279,16 +315,84 @@ def recent_headline(headlines, headline, published):
     return any(abs(published - timestamp) <= MATCH_TITLE_WINDOW for timestamp in headlines.get(headline, ()))
 
 
+def fact_fingerprints(value):
+    numbers = [re.sub(r"[\s,]", "", x.group()).replace("−", "-") for x in FACT_NUMBER.finditer(value)]
+    directions = [name for name, pattern in FACT_DIRECTION if pattern.search(value)]
+    warnings = sorted(set(FACT_WARNING.findall(value)))
+    return [digest("|".join(items)) if items else "" for items in (numbers, directions, warnings)]
+
+
+def short_news_body(article):
+    summary = BODY_LABEL.sub("", normalize(article.summary), count=1)
+    source = normalize(article.source).split("-", 1)[0].strip()
+    # Strip only a known source followed by a reporting marker or separator.
+    for label in (source, SOURCE_SUFFIX.sub("", source)):
+        if label and summary.startswith(label):
+            lead = SOURCE_LEAD.match(summary[len(label):])
+            if lead:
+                summary = summary[len(label) + lead.end():]
+                break
+    summary = BODY_FOOTER.sub("", summary).strip(" .。!！")
+    text = BODY_SEPARATORS.sub("", summary)
+    if (sum(char.isalnum() for char in text) < MIN_BODY_CHARS or len(text) > MAX_BODY_CHARS
+            or text == BODY_SEPARATORS.sub("", normalize(article.title)).strip(".!?！？")):
+        return None
+    facts = fact_fingerprints(summary)
+    receipt = {
+        "fingerprint": digest("body:" + text),
+        "source": digest("source:" + normalize(article.source)),
+        "published": article.published,
+        "facts": facts,
+        "title_facts": fact_fingerprints(normalize(article.title)),
+    }
+    return ShortNewsBody(text, receipt)
+
+
+def compatible_body(left, right):
+    if (left["source"] == right["source"] or abs(left["published"] - right["published"]) > MATCH_BODY_WINDOW
+            or left["facts"] != right["facts"]):
+        return False
+    left_title, right_title = left["title_facts"], right["title_facts"]
+    # Warnings must agree even when only one headline has one. Compare reported values or directions when both disclose them.
+    return (left_title[2] == right_title[2]
+            and all(not a or not b or a == b for a, b in zip(left_title[:2], right_title[:2])))
+
+
+def same_short_news(left, right):
+    if not compatible_body(left.receipt, right.receipt):
+        return False
+    short, long = sorted((left.text, right.text), key=len)
+    return len(short) * 10 >= len(long) * 9 and (long.startswith(short) or long.endswith(short))
+
+
+def valid_body_receipt(value):
+    if not isinstance(value, dict) or value.keys() != {"fingerprint", "source", "published", "facts", "title_facts"}:
+        return False
+    return (type(value["published"]) is int
+            and all(isinstance(value[key], str) and DIGEST.fullmatch(value[key]) for key in ("fingerprint", "source"))
+            and all(isinstance(items, list) and len(items) == 3
+                    and all(isinstance(item, str) and (not item or DIGEST.fullmatch(item)) for item in items)
+                    for items in (value["facts"], value["title_facts"])))
+
+
 def group_news(candidates):
     groups = []
     for article, keywords in candidates:
         keys, headline = set(article_keys(article)), headline_key(article)
         headlines = {headline: [article.published]} if headline else {}
-        item = NewsGroup(article, keys, headlines, {article.source}, keywords)
+        body = short_news_body(article)
+        item = NewsGroup(article, keys, headlines, {article.source}, keywords, body=body)
         matches = [group for group in groups if keys & group.keys
                    or recent_headline(group.headlines, headline, article.published)]
         if not matches:
-            groups.append(item)
+            # Compare only the first report of a group so estimates do not chain across different events.
+            match = next((group for group in groups if body and group.body and same_short_news(group.body, body)), None)
+            if match is None:
+                groups.append(item)
+            else:
+                if article.source not in match.sources:
+                    match.body_repeats += 1
+                match.absorb(item)
             continue
         first = matches[0]
         first.absorb(item)
@@ -339,6 +443,8 @@ def read_state(path):
                                      or not DIGEST.fullmatch(record["headline"])
                                      or type(record.get("published")) is not int):
             raise ValueError("状态文件的标题指纹无效")
+        if "body" in record and not valid_body_receipt(record["body"]):
+            raise ValueError("状态文件的正文指纹无效")
     queue = state.get("telegram_cleanup", [])
     if not isinstance(queue, list) or not all(valid_cleanup_receipt(item) for item in queue):
         raise ValueError("Telegram 清理队列无效")
@@ -355,7 +461,10 @@ def prune(state, now):
     budget = MAX_STATE_BYTES - len(json.dumps(state["feeds"], ensure_ascii=True)) - 256
     budget -= len(json.dumps(state.get("telegram_cleanup", []), ensure_ascii=True))
     for index in range(len(records) - 1, -1, -1):
-        budget -= len(records[index]["keys"]) * 67 + 180
+        record = records[index]
+        budget -= len(record["keys"]) * 67 + 180
+        if "body" in record:
+            budget -= len(json.dumps(record["body"], ensure_ascii=True)) + 12
         if budget < 0:
             records = records[index + 1:]
             break
@@ -594,9 +703,13 @@ def run(args, token, chat_id):
                 cleanup_ok = delete_own_news(cleanup_session, token, chat_id, state, now, retention)
     seen = {key for record in state["records"] for key in record["keys"]}
     delivered_headlines = {}
+    delivered_bodies = {}
     for record in state["records"]:
         if record.get("headline"):
             delivered_headlines.setdefault(record["headline"], []).append(record["published"])
+        if record.get("body"):
+            body = record["body"]
+            delivered_bodies.setdefault(body["fingerprint"], []).append(body)
     candidates = []
     available = 0
     failed_sources = []
@@ -636,6 +749,7 @@ def run(args, token, chat_id):
     if not args.dry_run and json.dumps(state, sort_keys=True) != original:
         save_state(args.state, state)
     published_count, failed_count, repeats = 0, 0, 0
+    body_merges = body_history_skips = 0
     next_send = 0.0
     with requests.Session() as session:
         groups = group_news(candidates)
@@ -644,11 +758,18 @@ def run(args, token, chat_id):
             if seen & group.keys or any(recent_headline(delivered_headlines, key, stamp)
                                         for key, stamps in group.headlines.items() for stamp in stamps):
                 continue
+            if group.body:
+                current_body = group.body.receipt
+                if any(compatible_body(previous, current_body)
+                       for previous in delivered_bodies.get(current_body["fingerprint"], ())):
+                    body_history_skips += 1
+                    continue
             message = telegram_text(group, matches)
             if args.dry_run:
                 LOG.info("预览｜%s", message.replace("\n", "｜"))
                 published_count += 1
                 repeats += len(group.sources) - 1
+                body_merges += group.body_repeats
                 continue
 
             if published_count >= limit:
@@ -665,6 +786,8 @@ def run(args, token, chat_id):
             headline = headline_key(article)
             if headline:
                 record.update(headline=headline, published=article.published)
+            if group.body:
+                record["body"] = group.body.receipt
             # 发送前先落盘。进程中断后优先避免二次发送同一条消息。
             state["records"].append(record)
             save_state(args.state, state)
@@ -687,11 +810,13 @@ def run(args, token, chat_id):
                 next_send = time.monotonic() + 1.0
                 published_count += 1
                 repeats += len(group.sources) - 1
+                body_merges += group.body_repeats
                 LOG.info("已推送｜%s｜%s", article.source, article.title[:140])
 
-    LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜合并跨源重复 %d｜推送异常 %d｜状态记录 %d",
+    LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜合并跨源重复 %d｜正文合并 %d｜正文跨轮跳过 %d｜推送异常 %d｜状态记录 %d",
              available, len(feeds), "预览" if args.dry_run else "已推送",
-             published_count, repeats, failed_count, len(state["records"]), extra={"public_summary": True})
+             published_count, repeats, body_merges, body_history_skips, failed_count, len(state["records"]),
+             extra={"public_summary": True})
     return 1 if not available or failed_count or not cleanup_ok else 0
 
 
