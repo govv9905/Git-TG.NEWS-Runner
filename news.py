@@ -1,0 +1,554 @@
+"""Git-TG.NEWS | GitHub Actions 工作流见 .github/workflows/news.yml。"""
+
+import argparse
+import calendar
+import hashlib
+import html
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+
+import feedparser
+import requests
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent
+LOG = logging.getLogger("git-tg-news")
+BEIJING = timezone(timedelta(hours=8))
+KEEP_SECONDS = 7 * 24 * 3600
+MAX_RECORDS = 5000
+MAX_FEED_BYTES = 5 * 1024 * 1024
+TIMEOUT = (5, 12)
+ATTEMPTS = 3
+DIGEST = re.compile(r"[0-9a-f]{64}")
+TRACKING = {"fbclid", "gclid", "msclkid", "igshid"}
+
+
+@dataclass(frozen=True)
+class Feed:
+    name: str
+    url: str
+    fallback_urls: tuple[str, ...] = ()
+    source_page: str | None = None
+
+
+@dataclass(frozen=True)
+class Article:
+    source: str
+    title: str
+    summary: str
+    link: str
+    published: int
+    has_article_link: bool = True
+
+
+class DeliveryError(RuntimeError):
+    def __init__(self, message, *, uncertain=False, stop=False):
+        super().__init__(message)
+        self.uncertain = uncertain
+        self.stop = stop
+
+
+def plain(value):
+    return " ".join(html.unescape(re.sub(r"<[^<>]{0,512}>", " ", str(value))).split())
+
+
+def normalize(value):
+    return unicodedata.normalize("NFKC", plain(value)).casefold()
+
+
+def make_matcher(words):
+    patterns = []
+    for word in words:
+        word = normalize(word)
+        if not word:
+            continue
+        pattern = re.escape(word)
+        # ASCII 边界允许“美国CPI公布”，防止 FED 误匹配 feed。
+        if word[0].isascii() and word[0].isalnum():
+            pattern = r"(?<![a-z0-9_])" + pattern
+        if word[-1].isascii() and word[-1].isalnum():
+            pattern += r"(?![a-z0-9_])"
+        patterns.append(pattern)
+    if not patterns:
+        raise ValueError("keywords 至少需要一个非空关键词")
+    return re.compile("|".join(patterns))
+
+
+def web_url(url):
+    if not isinstance(url, str) or len(url) > 2048 or re.search(r"[\s\x00-\x1f\x7f\\]", url):
+        return False
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+        return parts.scheme in ("http", "https") and bool(parts.hostname) and parts.username is None
+    except ValueError:
+        return False
+
+
+def read_config(path):
+    with path.open(encoding="utf-8-sig") as f:
+        config = json.load(f)
+    if not isinstance(config, dict):
+        raise ValueError("配置顶层必须是 JSON 对象")
+    sources = config.get("sources")
+    if not isinstance(sources, list) or not sources:
+        raise ValueError("sources 至少需要一个订阅源")
+    feeds, seen = [], set()
+    for source in sources:
+        if not isinstance(source, dict):
+            raise ValueError("sources 的每一项需要 name 和 url")
+        name, url = source.get("name"), source.get("url")
+        if not isinstance(name, str) or not plain(name) or not web_url(url):
+            raise ValueError("RSS 源需要有效的名称和 HTTP(S) 地址")
+        alternates = source.get("fallback_urls", [])
+        if not isinstance(alternates, list) or not all(web_url(u) for u in alternates):
+            raise ValueError("fallback_urls 必须是有效的 HTTP(S) 地址列表")
+        fallbacks = tuple(u for u in dict.fromkeys(alternates) if u != url)
+        source_page = source.get("source_page")
+        if source_page is not None and not web_url(source_page):
+            raise ValueError("source_page 必须是有效的 HTTP(S) 来源栏目地址")
+        if url not in seen:
+            seen.add(url)
+            feeds.append(Feed(plain(name)[:100], url, fallbacks, source_page))
+    words = config.get("keywords")
+    if not isinstance(words, list) or not all(isinstance(w, str) for w in words):
+        raise ValueError("keywords 必须是字符串列表")
+    backfill = config.get("initial_backfill_minutes", 0)
+    age = config.get("max_age_hours", 24)
+    if type(age) is not int or not 1 <= age <= 168:
+        raise ValueError("max_age_hours 必须是 1–168 的整数")
+    if type(backfill) is not int or not 0 <= backfill <= age * 60:
+        raise ValueError("initial_backfill_minutes 必须在 0 到 max_age_hours × 60 之间")
+    return feeds, make_matcher(words), backfill, age
+
+
+def retry_after(raw):
+    try:
+        return max(0.0, float(int(raw)))
+    except (ValueError, TypeError, OverflowError):
+        try:
+            return max(0.0, parsedate_to_datetime(raw).timestamp() - time.time())
+        except (ValueError, TypeError, IndexError, OverflowError):
+            return None
+
+
+def fetch_feed(feed):
+    for index, url in enumerate((feed.url, *feed.fallback_urls)):
+        if index:
+            LOG.info("%s｜尝试备用 RSS", feed.name)
+        articles = fetch_feed_url(feed, url)
+        if articles is not None:
+            return articles
+    return None
+
+
+def fetch_feed_url(feed, url):
+    for attempt in range(ATTEMPTS):
+        delay = 2 ** attempt
+        try:
+            with requests.get(url, timeout=TIMEOUT, stream=True, headers={
+                "User-Agent": "Git-TG.NEWS/1.0",
+                "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.2",
+            }) as response:
+                status = response.status_code
+                if status in (408, 425, 429, 500, 502, 503, 504):
+                    LOG.warning("%s｜HTTP %d（尝试 %d/%d）", feed.name, status, attempt + 1, ATTEMPTS)
+                    provided = retry_after(response.headers.get("Retry-After"))
+                    if provided is not None:
+                        if provided > 30:
+                            return None
+                        delay = max(delay, provided)
+                elif status != 200:
+                    LOG.warning("%s｜HTTP %d", feed.name, status)
+                    return None
+                else:
+                    data = bytearray()
+                    for chunk in response.iter_content(chunk_size=32768):
+                        data.extend(chunk)
+                        if len(data) > MAX_FEED_BYTES:
+                            LOG.warning("%s｜RSS 响应超过 5 MiB", feed.name)
+                            return None
+                    parsed = feedparser.parse(bytes(data), sanitize_html=True)
+                    if not parsed.version or (parsed.bozo and not parsed.entries):
+                        LOG.warning("%s｜响应不是可用的 RSS/Atom", feed.name)
+                        return None
+                    articles, missing_date, missing_link = [], 0, 0
+                    for entry in parsed.entries:
+                        raw_link = entry.get("link") or ""
+                        link = urljoin(response.url, raw_link) if raw_link else ""
+                        title = plain(entry.get("title") or "")
+                        if not title:
+                            continue
+                        has_article_link = web_url(link)
+                        if not has_article_link:
+                            missing_link += 1
+                            if not feed.source_page:
+                                continue
+                            link = feed.source_page
+                        stamp = entry.get("published_parsed") or entry.get("updated_parsed")
+                        try:
+                            published = calendar.timegm(stamp) if stamp is not None else None
+                        except (ValueError, TypeError, OverflowError, IndexError):
+                            published = None
+                        if published is None:
+                            missing_date += 1
+                            continue
+                        articles.append(Article(feed.name, title, plain(entry.get("summary") or ""),
+                                                link, published, has_article_link))
+                    if missing_link:
+                        action = "使用来源栏目" if feed.source_page else "已跳过"
+                        LOG.info("%s｜%d 条缺少单篇链接，%s", feed.name, missing_link, action)
+                    if missing_date:
+                        LOG.warning("%s｜跳过 %d 条未提供可解析发布时间的消息", feed.name, missing_date)
+                    LOG.info("%s｜读取 %d 条可用消息", feed.name, len(articles))
+                    return articles
+        except (requests.RequestException, ValueError) as error:
+            # 异常正文可能含请求地址，只记录异常类型。
+            LOG.warning("%s｜%s（尝试 %d/%d）", feed.name, type(error).__name__, attempt + 1, ATTEMPTS)
+        if attempt + 1 < ATTEMPTS:
+            time.sleep(delay)
+    return None
+
+
+def digest(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def article_keys(article):
+    title_key = digest(f"title:{normalize(article.title)}:{article.published // 60}")
+    if not article.has_article_link:
+        return [title_key]
+    parts = urlsplit(article.link)
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    params = sorted((k, v) for k, v in pairs if not k.lower().startswith("utm_") and k.lower() not in TRACKING)
+    fragment = parts.fragment if parts.fragment.startswith(("/", "!/")) else ""
+    url = urlunsplit((parts.scheme, parts.netloc.lower(), parts.path or "/", urlencode(params), fragment))
+    return [digest("url:" + url), title_key]
+
+
+@contextmanager
+def state_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(path.suffix + ".lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ValueError("无法锁定状态文件，可能已有一轮运行在使用它") from None
+        yield  # 关闭文件时，操作系统会释放文件锁。
+
+
+def read_state(path):
+    if not path.exists():
+        return {"version": 1, "feeds": {}, "records": []}
+    if path.stat().st_size > 2 * 1024 * 1024:
+        raise ValueError("状态文件超过 2 MiB，请检查文件")
+    with path.open(encoding="utf-8") as f:
+        state = json.load(f)
+    if not isinstance(state, dict) or state.get("version") != 1:
+        raise ValueError("状态文件版本无效，已停止推送以避免重复")
+    feeds, records = state.get("feeds"), state.get("records")
+    if not isinstance(feeds, dict) or not isinstance(records, list):
+        raise ValueError("状态文件结构无效，已停止推送以避免重复")
+    if any(not DIGEST.fullmatch(k) or type(v) is not int for k, v in feeds.items()):
+        raise ValueError("状态文件的源记录无效")
+    for record in records:
+        if (not isinstance(record, dict) or type(record.get("at")) is not int
+                or not isinstance(record.get("keys"), list) or not 1 <= len(record["keys"]) <= 2
+                or not all(isinstance(k, str) and DIGEST.fullmatch(k) for k in record["keys"])
+                or record.get("status") not in ("sent", "uncertain")):
+            raise ValueError("状态文件的推送记录无效，已停止推送以避免重复")
+    return state
+
+
+def prune(state, now):
+    current = (record for record in state["records"] if record["at"] >= now - KEEP_SECONDS)
+    state["records"] = sorted(current, key=lambda record: record["at"])[-MAX_RECORDS:]
+
+
+def save_state(path, state):
+    prune(state, int(time.time()))
+    # 同目录临时文件加原子替换，避免突然退出留下半份 JSON。
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".sent-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(state, f, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def telegram_text(article):
+    when = datetime.fromtimestamp(article.published, BEIJING).strftime("%Y-%m-%d %H:%M:%S（北京时间）")
+    label = "原文" if article.has_article_link else "来源栏目"
+    return f"{article.source}\n{article.title[:500]}\n发布时间 {when}\n{label} {article.link}"
+
+
+def send_telegram(session, token, chat_id, article):
+    send_telegram_text(session, token, chat_id, telegram_text(article))
+
+
+def send_telegram_text(session, token, chat_id, text):
+    body = {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}}
+    for attempt in range(ATTEMPTS):
+        try:
+            response = session.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json=body, timeout=TIMEOUT, allow_redirects=False,
+            )
+            with response:
+                status = response.status_code
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                if status == 200 and payload.get("ok") is True:
+                    return
+                if status == 429 or payload.get("error_code") == 429:
+                    params = payload.get("parameters")
+                    raw = params.get("retry_after") if isinstance(params, dict) else None
+                    delay = retry_after(raw) if raw is not None else retry_after(response.headers.get("Retry-After"))
+                    delay = delay if delay is not None else float(2 ** attempt)
+                    if attempt + 1 == ATTEMPTS or delay > 30:
+                        raise DeliveryError("Telegram 限流，留待下一轮", stop=True)
+                    LOG.warning("Telegram 限流，等待 %.1f 秒后重试", delay)
+                    time.sleep(delay)
+                    continue
+                if (status == 200 and payload.get("ok") is not False) or status >= 500:
+                    raise DeliveryError(f"Telegram 返回 HTTP {status}，送达状态未知", uncertain=True, stop=True)
+                raise DeliveryError(f"Telegram 拒绝请求（HTTP {status}）", stop=True)
+        except requests.exceptions.ConnectTimeout:
+            if attempt + 1 == ATTEMPTS:
+                raise DeliveryError("Telegram 连接超时，留待下一轮", stop=True) from None
+            LOG.warning("Telegram 尚未建立连接，正在重试")
+            time.sleep(2 ** attempt)
+        except requests.RequestException as error:
+            # 读超时或连接中断发生时，请求可能已被接收，重试可能导致重复。
+            raise DeliveryError(f"Telegram {type(error).__name__}，送达状态未知", uncertain=True, stop=True) from None
+
+
+def telegram_query(session, token, method, params=None):
+    # Telegram 方法名只来自本地常量。禁用重定向并隐藏异常正文和完整请求地址。
+    try:
+        with session.post(
+            f"https://api.telegram.org/bot{token}/{method}",
+            json=params or {}, timeout=TIMEOUT, allow_redirects=False,
+        ) as response:
+            status = response.status_code
+            if status == 409 and method == "getUpdates":
+                raise DeliveryError("Telegram 更新接口返回冲突，请查看机器人是否已使用 Webhook 或在其他程序轮询")
+            if status != 200:
+                raise DeliveryError(f"Telegram {method} 返回 HTTP {status}")
+            payload = response.json()
+    except (requests.RequestException, ValueError) as error:
+        raise DeliveryError(f"Telegram {method} 失败（{type(error).__name__}）") from None
+    if not isinstance(payload, dict) or payload.get("ok") is not True or "result" not in payload:
+        raise DeliveryError(f"Telegram {method} 未返回有效结果")
+    return payload["result"]
+
+
+def discover_group(session, token, username):
+    if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_]+", username):
+        raise DeliveryError("未能读取 Bot 用户名")
+    command = f"/newscheck@{username}"
+    # 不传 offset，既不确认也不丢弃其他程序的更新，只匹配目标群主动发送的命令。
+    updates = telegram_query(session, token, "getUpdates", {"limit": 100, "timeout": 0})
+    if not isinstance(updates, list):
+        raise DeliveryError("Telegram getUpdates 未返回更新列表")
+    group_ids = set()
+    for update in updates:
+        message = update.get("message") or {}
+        chat = message.get("chat") or {}
+        date = message.get("date")
+        value = message.get("text") or ""
+        if (chat.get("type") in ("group", "supergroup") and type(chat.get("id")) is int
+                and type(date) is int and -60 <= time.time() - date <= 600
+                and value.strip().casefold() == command.casefold()):
+            group_ids.add(chat["id"])
+    if len(group_ids) > 1:
+        raise DeliveryError("多个群在近 10 分钟内发送了测试命令，无法确认唯一群组")
+    if not group_ids:
+        LOG.info("请在目标群发送 %s，再运行一次 --find-chat。", command)
+        return 1
+    # 仅在本地交互终端显示 ID，Actions 中禁用此模式。
+    print(f"CHAT_ID={group_ids.pop()}")
+    return 0
+
+
+def diagnose_telegram(args, token, chat_id):
+    with requests.Session() as session:
+        bot = telegram_query(session, token, "getMe")
+        if not isinstance(bot, dict) or type(bot.get("id")) is not int or bot.get("is_bot") is not True:
+            raise DeliveryError("Telegram 凭据未通过 Bot 身份检查")
+        if args.find_chat:
+            return discover_group(session, token, bot.get("username"))
+        chat = telegram_query(session, token, "getChat", {"chat_id": chat_id})
+        if not isinstance(chat, dict) or chat.get("type") not in ("group", "supergroup") or type(chat.get("id")) is not int:
+            raise DeliveryError("测试目标须为 Telegram 群组或超级群组")
+        member = telegram_query(session, token, "getChatMember", {"chat_id": chat["id"], "user_id": bot["id"]})
+        if not isinstance(member, dict):
+            raise DeliveryError("无法核实 Bot 在目标群组的成员状态")
+        status = member.get("status")
+        permissions = chat.get("permissions") or {}
+        allowed = (
+            status in ("creator", "administrator")
+            or (status == "member" and permissions.get("can_send_messages") is not False)
+            or (status == "restricted" and member.get("is_member") is True
+                and member.get("can_send_messages") is True)
+        )
+        if not allowed:
+            raise DeliveryError("Bot 未加入目标群，或群权限禁止它发送文字")
+        LOG.info("Telegram 检查通过｜Bot 身份、目标群和发言权限正常")
+        if args.test_telegram:
+            send_telegram_text(session, token, chat["id"], "Git-TG.NEWS 连通性测试｜这是一条测试消息。")
+            LOG.info("Telegram 已确认接收 1 条测试消息")
+    return 0
+
+
+def run(args, token, chat_id):
+    feeds, matches, backfill, age = read_config(args.config)
+    now = int(time.time())
+    state = read_state(args.state)
+    original = json.dumps(state, sort_keys=True)
+    prune(state, now)
+    seen = {key for record in state["records"] for key in record["keys"]}
+    candidates = []
+    available = 0
+
+    # 独立请求并行执行，单源故障不会妨碍其他源。
+    with ThreadPoolExecutor(max_workers=min(4, len(feeds))) as executor:
+        for feed, articles in zip(feeds, executor.map(fetch_feed, feeds)):
+            if articles is None:
+                continue
+            available += 1
+            identity = digest(feed.url)
+            new_feed = identity not in state["feeds"]
+            if new_feed and not args.dry_run:
+                state["feeds"][identity] = now - backfill * 60
+                if backfill == 0:
+                    LOG.info("%s｜首次运行，已建立基线", feed.name)
+                    continue
+            floor = max(now - age * 3600, state["feeds"].get(identity, 0))
+            for article in articles:
+                if not floor <= article.published <= now + 3600:
+                    continue
+                if matches.search(normalize(article.title + " " + article.summary)):
+                    candidates.append(article)
+
+    if not args.dry_run and json.dumps(state, sort_keys=True) != original:
+        save_state(args.state, state)
+    published_count, failed_count = 0, 0
+    next_send = 0.0
+    with requests.Session() as session:
+        for article in sorted(candidates, key=lambda a: a.published):
+            keys = article_keys(article)
+            if seen.intersection(keys):
+                seen.update(keys)
+                continue
+            if args.dry_run:
+                LOG.info("预览｜%s", telegram_text(article).replace("\n", "｜"))
+                seen.update(keys)
+                published_count += 1
+                continue
+
+            delay = next_send - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            record = {"keys": keys, "at": int(time.time()), "status": "uncertain"}
+            # 发送前先落盘。进程中断后优先避免二次发送同一条消息。
+            state["records"].append(record)
+            save_state(args.state, state)
+            try:
+                send_telegram(session, token, chat_id, article)
+            except DeliveryError as error:
+                if not error.uncertain:
+                    state["records"].remove(record)
+                    save_state(args.state, state)
+                LOG.error("%s｜%s", article.source, error)
+                failed_count += 1
+                if error.stop:
+                    break
+            else:
+                record["status"] = "sent"
+                save_state(args.state, state)
+                seen.update(keys)
+                next_send = time.monotonic() + 1.0
+                published_count += 1
+                LOG.info("已推送｜%s｜%s", article.source, article.title[:140])
+
+    LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜推送异常 %d｜状态记录 %d",
+             available, len(feeds), "预览" if args.dry_run else "已推送",
+             published_count, failed_count, len(state["records"]))
+    return 1 if not available or failed_count else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Git-TG.NEWS 财经快讯归集")
+    parser.add_argument("--config", type=Path, default=ROOT / "config.json", help="RSS 与关键词配置")
+    parser.add_argument("--state", type=Path, default=ROOT / ".state" / "sent_ids.json", help="去重状态文件")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="预览匹配项，跳过推送与状态写入")
+    mode.add_argument("--find-chat", action="store_true", help="在本地核对目标群发送的测试命令，获取群 ID")
+    mode.add_argument("--check-telegram", action="store_true", help="只读检查 Bot、目标群和发言权限")
+    mode.add_argument("--test-telegram", action="store_true", help="向配置的 Telegram 群发送一条测试消息")
+    parser.add_argument("--summaries-only", action="store_true", help="邮件以外的公开运行日志仅显示汇总")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    if args.summaries_only:
+        LOG.addFilter(lambda record: isinstance(record.msg, str) and record.msg.startswith("本轮结束｜"))
+    on_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    if args.find_chat and on_actions:
+        LOG.error("--find-chat 只可在本地终端使用")
+        return 2
+    if not on_actions and not args.dry_run:
+        load_dotenv(ROOT / ".env", override=False, encoding="utf-8-sig")
+    BOT_TOKEN = os.environ.get("BOT_TOKEN")
+    CHAT_ID = os.environ.get("CHAT_ID")
+    token, chat_id = (BOT_TOKEN or "").strip(), (CHAT_ID or "").strip()
+    if not args.dry_run and not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        LOG.error("BOT_TOKEN 缺失或格式有误")
+        return 2
+    if not (args.dry_run or args.find_chat) and not re.fullmatch(r"-?[0-9]+|@[A-Za-z0-9_]+", chat_id):
+        LOG.error("CHAT_ID 缺失或格式有误")
+        return 2
+    try:
+        if args.find_chat or args.check_telegram or args.test_telegram:
+            return diagnose_telegram(args, token, chat_id)
+        with nullcontext() if args.dry_run else state_lock(args.state):
+            return run(args, token, chat_id)
+    except DeliveryError as error:
+        LOG.error("%s", error)
+        return 1
+    except (OSError, ValueError) as error:
+        LOG.error("运行中止｜%s", str(error).replace(token, "[已隐藏]") if token else str(error))
+        return 2
+    except Exception as error:
+        LOG.error("未预期的错误｜%s", type(error).__name__)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

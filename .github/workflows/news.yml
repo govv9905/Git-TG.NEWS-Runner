@@ -1,0 +1,126 @@
+name: Git-TG.NEWS
+on:
+  schedule:
+    - cron: '3-59/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Preview RSS, check Telegram access, or run the collector'
+        type: choice
+        options: [rss-preview, telegram-check, collect]
+        default: rss-preview
+permissions:
+  contents: read
+concurrency:
+  group: git-tg-news-runtime
+  cancel-in-progress: false
+jobs:
+  news:
+    if: >-
+      github.ref_name == github.event.repository.default_branch &&
+      (inputs.mode == 'rss-preview' || inputs.mode == 'telegram-check' || vars.NEWS_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -q -r requirements.txt
+
+      - name: Restore private configuration and delivery state
+        id: restore
+        if: inputs.mode != 'telegram-check'
+        env:
+          PRIVATE_KEY: ${{ secrets.DATA_REPO_KEY }}
+          DATA_REMOTE: ${{ secrets.DATA_REPO_REMOTE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$PRIVATE_KEY"
+          test -n "$DATA_REMOTE"
+          secret_dir="$RUNNER_TEMP/news-private"
+          mkdir -p "$secret_dir"
+          printf '%s\n' "$PRIVATE_KEY" > "$secret_dir/id"
+          cat > "$secret_dir/known_hosts" <<'EOF'
+          github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+          EOF
+          cat > "$secret_dir/ssh-config" <<EOF
+          Host github.com
+            HostName ssh.github.com
+            Port 443
+            HostKeyAlias github.com
+            UserKnownHostsFile $secret_dir/known_hosts
+            StrictHostKeyChecking yes
+            IdentitiesOnly yes
+            BatchMode yes
+            IdentityFile $secret_dir/id
+          EOF
+          export GIT_SSH_COMMAND="ssh -F $secret_dir/ssh-config"
+          if ! git clone --quiet --no-tags --single-branch --branch main "$DATA_REMOTE" "$secret_dir/data" 2>/dev/null; then
+            echo '::error::Private configuration could not be retrieved.'
+            exit 1
+          fi
+          if ! git -C "$secret_dir/data" fetch --quiet --no-tags origin refs/heads/news-state:refs/remotes/origin/news-state 2>/dev/null; then
+            echo '::error::Private delivery state could not be retrieved.'
+            exit 1
+          fi
+          git -C "$secret_dir/data" show refs/remotes/origin/news-state:sent_ids.json > "$secret_dir/sent_ids.json"
+          test -s "$secret_dir/data/config.json"
+          test -s "$secret_dir/sent_ids.json"
+          echo 'Private configuration and delivery state retrieved.'
+
+      - name: RSS preview
+        if: inputs.mode == 'rss-preview'
+        run: python news.py --summaries-only --dry-run --config "$RUNNER_TEMP/news-private/data/config.json" --state "$RUNNER_TEMP/news-private/sent_ids.json"
+
+      - name: Telegram read-only check
+        if: inputs.mode == 'telegram-check'
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: |
+          if python news.py --summaries-only --check-telegram; then
+            echo 'Telegram group permissions verified. No message sent.'
+          else
+            echo '::error::Telegram credentials or group permissions could not be verified.'
+            exit 1
+          fi
+
+      - name: Collect and send
+        id: collect
+        if: github.event_name == 'schedule' || inputs.mode == 'collect'
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python news.py --summaries-only --config "$RUNNER_TEMP/news-private/data/config.json" --state "$RUNNER_TEMP/news-private/sent_ids.json"
+
+      - name: Save private delivery state
+        if: always() && steps.restore.outcome == 'success' && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure')
+        shell: bash
+        run: |
+          set -euo pipefail
+          secret_dir="$RUNNER_TEMP/news-private"
+          export GIT_SSH_COMMAND="ssh -F $secret_dir/ssh-config"
+          cd "$secret_dir/data"
+          base=refs/remotes/origin/news-state
+          blob=$(git hash-object -w -- "$secret_dir/sent_ids.json")
+          tree=$(printf '100644 blob %s\tsent_ids.json\n' "$blob" | git mktree)
+          if [[ "$tree" != "$(git rev-parse "$base^{tree}")" ]]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            commit=$(git commit-tree "$tree" -p "$base" -m 'Update news delivery state')
+            if ! git push --quiet origin "$commit:refs/heads/news-state" 2>/dev/null; then
+              echo '::error::Could not save private delivery state.'
+              exit 1
+            fi
+          fi
+          echo 'Private delivery state verified.'
+
+      - name: Remove deployment credentials
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/news-private/id"
