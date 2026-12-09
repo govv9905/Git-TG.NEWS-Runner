@@ -96,6 +96,9 @@ TRANSFER_QUANTITY_FIRST = re.compile(
 TRANSFER_ASSET_FIRST = re.compile(
     rf"(?P<asset>{TRANSFER_ASSET})\s*{TRANSFER_MOVE}\s*(?P<quantity>{TRANSFER_AMOUNT})\s*(?:枚|个)?"
 )
+TRANSFER_ACTION_FIRST = re.compile(
+    rf"{TRANSFER_MOVE}\s*(?P<quantity>{TRANSFER_AMOUNT})\s*(?:枚|个)?\s*(?P<asset>{TRANSFER_ASSET})"
+)
 TRANSFER_VALUE = re.compile(
     rf"\s*[,;:。]\s*(?:价值|估值|约合|折合|worth)\s*(?:约|大约|approximately|about)?\s*"
     rf"(?P<dollar>us\$|\$)?\s*(?P<amount>{TRANSFER_AMOUNT})\s*"
@@ -468,7 +471,8 @@ def transfer_fingerprint(article):
     if miner:
         title = title[miner.end():]
     title = TRANSFER_COMPLETED.sub("", title, count=1)
-    transfer = TRANSFER_QUANTITY_FIRST.match(title) or TRANSFER_ASSET_FIRST.match(title)
+    transfer = (TRANSFER_QUANTITY_FIRST.match(title) or TRANSFER_ASSET_FIRST.match(title)
+                or TRANSFER_ACTION_FIRST.match(title))
     if not transfer:
         return None
     valuation = TRANSFER_VALUE.fullmatch(title[transfer.end():])
