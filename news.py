@@ -11,6 +11,7 @@ import re
 import tempfile
 import time
 import unicodedata
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -36,7 +37,7 @@ TELEGRAM_DELETE_PER_RUN = 300
 MAX_RECORD_KEYS = 16
 MATCH_TITLE_WINDOW = 6 * 3600
 MATCH_BODY_WINDOW = 8 * 3600
-MATCH_PRICE_WINDOW = 3600
+MARKET_EVENT_WINDOWS = {"price": 3600, "transfer": 30 * 60}
 MIN_BODY_CHARS = 32
 MAX_BODY_CHARS = 650
 BODY_LABEL = re.compile(r"^(?:【(?:快讯|消息|速报|要闻)】|\[(?:快讯|消息|速报|要闻)\])\s*")
@@ -80,6 +81,26 @@ PRICE_CHANGE = re.compile(
     r"\s*(?:为|约|达)?\s*(?P<value>[+\-−]?\d{1,3}(?:\.\d{1,6})?)\s*%"
     r"(?:\s+(?P<english>intraday|today|on the day|(?:in (?:the )?(?:last |past )?)?24\s*(?:hours?|h)))?"
 )
+TRANSFER_REPORTER = re.compile(r"^(?:链上监测|链上快讯|(?:据\s*)?whale alert(?:\s*监测)?)\s*[:,：，]\s*")
+TRANSFER_MINER = re.compile(
+    r"^(?:某|一位|该)?\s*(?P<year>(?:19|20)\d{2})\s*年\s*(?:的\s*)?"
+    r"(?:(?:早期|远古|古早)\s*)?(?:(?:比特币|btc)\s*)?矿工\s*"
+)
+TRANSFER_COMPLETED = re.compile(r"^(?:或\s*)?(?:已\s*)?完成\s*")
+TRANSFER_AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+TRANSFER_ASSET = r"比特币|bitcoin|btc|以太坊|ethereum|eth"
+TRANSFER_MOVE = r"(?:发生\s*)?(?:一笔\s*)?(?:大额\s*)?(?:迁移|转移|转账|划转|transferred)"
+TRANSFER_QUANTITY_FIRST = re.compile(
+    rf"(?P<quantity>{TRANSFER_AMOUNT})\s*(?:枚|个)?\s*(?P<asset>{TRANSFER_ASSET})\s*{TRANSFER_MOVE}"
+)
+TRANSFER_ASSET_FIRST = re.compile(
+    rf"(?P<asset>{TRANSFER_ASSET})\s*{TRANSFER_MOVE}\s*(?P<quantity>{TRANSFER_AMOUNT})\s*(?:枚|个)?"
+)
+TRANSFER_VALUE = re.compile(
+    rf"\s*[,;:。]\s*(?:价值|估值|约合|折合|worth)\s*(?:约|大约|approximately|about)?\s*"
+    rf"(?P<dollar>us\$|\$)?\s*(?P<amount>{TRANSFER_AMOUNT})\s*"
+    r"(?P<scale>万|亿|million|billion|[mb])?\s*(?P<currency>美元|美金|usd)?"
+)
 DEFAULT_MAX_MESSAGES_PER_RUN = 5
 MAX_FEED_BYTES = 5 * 1024 * 1024
 TIMEOUT = (5, 12)
@@ -121,8 +142,8 @@ class NewsGroup:
     keywords: set[str] = field(default_factory=set)
     body: ShortNewsBody | None = None
     body_repeats: int = 0
-    price_move: dict | None = None
-    price_repeats: int = 0
+    market_event: dict | None = None
+    market_repeats: Counter = field(default_factory=Counter)
 
     def absorb(self, other):
         self.keys.update(other.keys)
@@ -131,7 +152,7 @@ class NewsGroup:
         self.sources.update(other.sources)
         self.keywords.update(other.keywords)
         self.body_repeats += other.body_repeats
-        self.price_repeats += other.price_repeats
+        self.market_repeats.update(other.market_repeats)
 
 
 class DeliveryError(RuntimeError):
@@ -437,15 +458,60 @@ def price_move_fingerprint(article):
             "source": digest("source:" + normalize(article.source)), "published": article.published}
 
 
-def same_price_move(left, right):
-    return (left["fingerprint"] == right["fingerprint"] and left["source"] != right["source"]
-            and abs(left["published"] - right["published"]) <= MATCH_PRICE_WINDOW)
+def transfer_fingerprint(article):
+    title = strip_source_prefix(article.title, article.source).strip(" .。!！")
+    if len(title) > 200:
+        return None
+    title = TRANSFER_REPORTER.sub("", title, count=1)
+    miner = TRANSFER_MINER.match(title)
+    actor = "miner:" + miner["year"] if miner else ""
+    if miner:
+        title = title[miner.end():]
+    title = TRANSFER_COMPLETED.sub("", title, count=1)
+    transfer = TRANSFER_QUANTITY_FIRST.match(title) or TRANSFER_ASSET_FIRST.match(title)
+    if not transfer:
+        return None
+    valuation = TRANSFER_VALUE.fullmatch(title[transfer.end():])
+    if not valuation or not (valuation["dollar"] or valuation["currency"]):
+        return None
+    quantity, amount = (value.replace(",", "") for value in (transfer["quantity"], valuation["amount"]))
+    if max(len(quantity), len(amount)) > 16:
+        return None
+    coins = Decimal(quantity).normalize()
+    scale = {"万": 10_000, "亿": 100_000_000, "m": 1_000_000, "million": 1_000_000,
+             "b": 1_000_000_000, "billion": 1_000_000_000}.get(valuation["scale"], 1)
+    value_usd = (Decimal(amount) * scale).normalize()
+    if coins <= 0 or value_usd <= 0:
+        return None
+    asset = PRICE_MARKET_ASSETS[transfer["asset"]]
+    return {"fingerprint": digest(f"on-chain-transfer:{actor}|{asset}|{coins}|{value_usd}"),
+            "source": digest("source:" + normalize(article.source)), "published": article.published}
 
 
-def valid_price_move(value):
+def market_event_fingerprint(article):
+    price = price_move_fingerprint(article)
+    if price:
+        return {**price, "kind": "price"}
+    transfer = transfer_fingerprint(article)
+    return {**transfer, "kind": "transfer"} if transfer else None
+
+
+def same_market_event(left, right):
+    return (left["kind"] == right["kind"] and left["fingerprint"] == right["fingerprint"]
+            and left["source"] != right["source"]
+            and abs(left["published"] - right["published"]) <= MARKET_EVENT_WINDOWS[left["kind"]])
+
+
+def valid_market_fingerprint(value):
     return (isinstance(value, dict) and value.keys() == {"fingerprint", "source", "published"}
             and type(value["published"]) is int
             and all(isinstance(value[key], str) and DIGEST.fullmatch(value[key]) for key in ("fingerprint", "source")))
+
+
+def valid_market_event(value):
+    return (isinstance(value, dict) and isinstance(value.get("kind"), str)
+            and value["kind"] in MARKET_EVENT_WINDOWS
+            and valid_market_fingerprint({key: item for key, item in value.items() if key != "kind"}))
 
 
 def group_news(candidates):
@@ -454,15 +520,15 @@ def group_news(candidates):
         keys, headline = set(article_keys(article)), headline_key(article)
         headlines = {headline: [article.published]} if headline else {}
         body = short_news_body(article)
-        price_move = price_move_fingerprint(article)
-        item = NewsGroup(article, keys, headlines, {article.source}, keywords, body=body, price_move=price_move)
+        market_event = market_event_fingerprint(article)
+        item = NewsGroup(article, keys, headlines, {article.source}, keywords, body=body, market_event=market_event)
         matches = [group for group in groups if keys & group.keys
                    or recent_headline(group.headlines, headline, article.published)]
         if not matches:
             # Compare the first report only to avoid chaining separate events across time.
             for group in groups:
-                if price_move and group.price_move and same_price_move(group.price_move, price_move):
-                    group.price_repeats += article.source not in group.sources
+                if market_event and group.market_event and same_market_event(group.market_event, market_event):
+                    group.market_repeats[market_event["kind"]] += article.source not in group.sources
                 elif body and group.body and same_short_news(group.body, body):
                     group.body_repeats += article.source not in group.sources
                 else:
@@ -523,8 +589,10 @@ def read_state(path):
             raise ValueError("状态文件的标题指纹无效")
         if "body" in record and not valid_body_receipt(record["body"]):
             raise ValueError("状态文件的正文指纹无效")
-        if "price_move" in record and not valid_price_move(record["price_move"]):
-            raise ValueError("状态文件的价格事件指纹无效")
+        if "price_move" in record and not valid_market_fingerprint(record["price_move"]):
+            raise ValueError("状态文件的旧版价格事件指纹无效")
+        if "market_event" in record and not valid_market_event(record["market_event"]):
+            raise ValueError("状态文件的行情事件指纹无效")
     queue = state.get("telegram_cleanup", [])
     if not isinstance(queue, list) or not all(valid_cleanup_receipt(item) for item in queue):
         raise ValueError("Telegram 清理队列无效")
@@ -543,7 +611,7 @@ def prune(state, now):
     for index in range(len(records) - 1, -1, -1):
         record = records[index]
         budget -= len(record["keys"]) * 67 + 180
-        for key in ("body", "price_move"):
+        for key in ("body", "price_move", "market_event"):
             if key in record:
                 budget -= len(json.dumps(record[key], ensure_ascii=True)) + len(key) + 8
         if budget < 0:
@@ -785,16 +853,19 @@ def run(args, token, chat_id):
     seen = {key for record in state["records"] for key in record["keys"]}
     delivered_headlines = {}
     delivered_bodies = {}
-    delivered_prices = {}
+    delivered_events = {}
     for record in state["records"]:
         if record.get("headline"):
             delivered_headlines.setdefault(record["headline"], []).append(record["published"])
         if record.get("body"):
             body = record["body"]
             delivered_bodies.setdefault(body["fingerprint"], []).append(body)
-        if record.get("price_move"):
-            price_move = record["price_move"]
-            delivered_prices.setdefault(price_move["fingerprint"], []).append(price_move)
+        event = record.get("market_event")
+        if event is None and "price_move" in record:
+            # Existing private records still use the previous price-only format.
+            event = {**record["price_move"], "kind": "price"}
+        if event:
+            delivered_events.setdefault(event["fingerprint"], []).append(event)
     candidates = []
     available = 0
     failed_sources = []
@@ -835,7 +906,7 @@ def run(args, token, chat_id):
         save_state(args.state, state)
     published_count, failed_count, repeats = 0, 0, 0
     body_merges = body_history_skips = 0
-    price_merges = price_history_skips = 0
+    event_merges, event_history_skips = Counter(), Counter()
     next_send = 0.0
     with requests.Session() as session:
         groups = group_news(candidates)
@@ -844,10 +915,10 @@ def run(args, token, chat_id):
             if seen & group.keys or any(recent_headline(delivered_headlines, key, stamp)
                                         for key, stamps in group.headlines.items() for stamp in stamps):
                 continue
-            if group.price_move:
-                earlier = delivered_prices.get(group.price_move["fingerprint"], ())
-                if any(same_price_move(previous, group.price_move) for previous in earlier):
-                    price_history_skips += 1
+            if group.market_event:
+                earlier = delivered_events.get(group.market_event["fingerprint"], ())
+                if any(same_market_event(previous, group.market_event) for previous in earlier):
+                    event_history_skips[group.market_event["kind"]] += 1
                     continue
             if group.body:
                 current_body = group.body.receipt
@@ -861,7 +932,7 @@ def run(args, token, chat_id):
                 published_count += 1
                 repeats += len(group.sources) - 1
                 body_merges += group.body_repeats
-                price_merges += group.price_repeats
+                event_merges.update(group.market_repeats)
                 continue
 
             if published_count >= limit:
@@ -880,8 +951,8 @@ def run(args, token, chat_id):
                 record.update(headline=headline, published=article.published)
             if group.body:
                 record["body"] = group.body.receipt
-            if group.price_move:
-                record["price_move"] = group.price_move
+            if group.market_event:
+                record["market_event"] = group.market_event
             # 发送前先落盘。进程中断后优先避免二次发送同一条消息。
             state["records"].append(record)
             save_state(args.state, state)
@@ -905,14 +976,15 @@ def run(args, token, chat_id):
                 published_count += 1
                 repeats += len(group.sources) - 1
                 body_merges += group.body_repeats
-                price_merges += group.price_repeats
+                event_merges.update(group.market_repeats)
                 LOG.info("已推送｜%s｜%s", article.source, article.title[:140])
 
     LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜合并跨源重复 %d｜正文合并 %d｜正文跨轮跳过 %d｜"
-             "价格事件合并 %d｜价格事件跨轮跳过 %d｜推送异常 %d｜状态记录 %d",
+             "价格事件合并 %d｜价格事件跨轮跳过 %d｜转账事件合并 %d｜转账事件跨轮跳过 %d｜推送异常 %d｜状态记录 %d",
              available, len(feeds), "预览" if args.dry_run else "已推送",
-             published_count, repeats, body_merges, body_history_skips, price_merges, price_history_skips,
-             failed_count, len(state["records"]), extra={"public_summary": True})
+             published_count, repeats, body_merges, body_history_skips, event_merges["price"], event_history_skips["price"],
+             event_merges["transfer"], event_history_skips["transfer"], failed_count, len(state["records"]),
+             extra={"public_summary": True})
     return 1 if not available or failed_count or not cleanup_ok else 0
 
 
