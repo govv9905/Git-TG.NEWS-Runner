@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -35,6 +36,7 @@ TELEGRAM_DELETE_PER_RUN = 300
 MAX_RECORD_KEYS = 16
 MATCH_TITLE_WINDOW = 6 * 3600
 MATCH_BODY_WINDOW = 8 * 3600
+MATCH_PRICE_WINDOW = 3600
 MIN_BODY_CHARS = 32
 MAX_BODY_CHARS = 650
 BODY_LABEL = re.compile(r"^(?:【(?:快讯|消息|速报|要闻)】|\[(?:快讯|消息|速报|要闻)\])\s*")
@@ -61,6 +63,23 @@ FACT_DIRECTION = (
     ("break_below", re.compile(r"跌破|失守")),
 )
 FACT_WARNING = re.compile(r"否认|辟谣|澄清|更正|修正|撤回|取消|暂停|停止|反转|尚未|仍未|未能|未获|未确认|不实|暂无|不会|不再|否决|推迟|延后")
+PRICE_MARKET_ASSETS = {"比特币": "btc", "bitcoin": "btc", "btc": "btc",
+                       "以太坊": "eth", "ethereum": "eth", "eth": "eth"}
+PRICE_BREAK_BELOW = {"跌破", "下破", "跌穿", "失守", "break below", "breaks below", "crosses below"}
+PRICE_CROSSING = re.compile(
+    r"(?P<asset>比特币|bitcoin|btc|以太坊|ethereum|eth)\s*"
+    r"(?:(?:价格|报价|现价|刚刚|短线|短时|盘中|已)\s*){0,3}"
+    r"(?P<crossing>突破|上破|升破|涨破|站上|跌破|下破|跌穿|失守|breaks?\s+(?:above|below)|crosses\s+(?:above|below))"
+    r"\s*(?P<dollar>us\$|\$)?\s*(?P<level>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"\s*(?P<scale>万|[km])?\s*(?P<currency>美元|美金|usdt|usdc|usd)?\s*(?:整数关口|关口|大关)?"
+    r"(?:\s*[,。;:]\s*(?P<change>.+))?"
+)
+PRICE_CHANGE = re.compile(
+    r"(?P<period>日内|盘中|今日|(?:过去)?\s*24\s*(?:小时|h))?\s*"
+    r"(?:累计)?(?P<direction>涨幅|跌幅|上涨|下跌|涨|跌|up|down)"
+    r"\s*(?:为|约|达)?\s*(?P<value>[+\-−]?\d{1,3}(?:\.\d{1,6})?)\s*%"
+    r"(?:\s+(?P<english>intraday|today|on the day|(?:in (?:the )?(?:last |past )?)?24\s*(?:hours?|h)))?"
+)
 DEFAULT_MAX_MESSAGES_PER_RUN = 5
 MAX_FEED_BYTES = 5 * 1024 * 1024
 TIMEOUT = (5, 12)
@@ -102,6 +121,8 @@ class NewsGroup:
     keywords: set[str] = field(default_factory=set)
     body: ShortNewsBody | None = None
     body_repeats: int = 0
+    price_move: dict | None = None
+    price_repeats: int = 0
 
     def absorb(self, other):
         self.keys.update(other.keys)
@@ -110,6 +131,7 @@ class NewsGroup:
         self.sources.update(other.sources)
         self.keywords.update(other.keywords)
         self.body_repeats += other.body_repeats
+        self.price_repeats += other.price_repeats
 
 
 class DeliveryError(RuntimeError):
@@ -322,16 +344,19 @@ def fact_fingerprints(value):
     return [digest("|".join(items)) if items else "" for items in (numbers, directions, warnings)]
 
 
-def short_news_body(article):
-    summary = BODY_LABEL.sub("", normalize(article.summary), count=1)
-    source = normalize(article.source).split("-", 1)[0].strip()
-    # Strip only a known source followed by a reporting marker or separator.
+def strip_source_prefix(value, source):
+    text = BODY_LABEL.sub("", normalize(value), count=1)
+    source = normalize(source).split("-", 1)[0].strip()
     for label in (source, SOURCE_SUFFIX.sub("", source)):
-        if label and summary.startswith(label):
-            lead = SOURCE_LEAD.match(summary[len(label):])
+        if label and text.startswith(label):
+            lead = SOURCE_LEAD.match(text[len(label):])
             if lead:
-                summary = summary[len(label) + lead.end():]
-                break
+                return text[len(label) + lead.end():]
+    return text
+
+
+def short_news_body(article):
+    summary = strip_source_prefix(article.summary, article.source)
     summary = BODY_FOOTER.sub("", summary).strip(" .。!！")
     text = BODY_SEPARATORS.sub("", summary)
     if (sum(char.isalnum() for char in text) < MIN_BODY_CHARS or len(text) > MAX_BODY_CHARS
@@ -375,24 +400,77 @@ def valid_body_receipt(value):
                     for items in (value["facts"], value["title_facts"])))
 
 
+def price_move_fingerprint(article):
+    # Require the entire headline to be one price crossing, optionally followed by its percentage move.
+    title = strip_source_prefix(article.title, article.source).strip(" .。!?！？")
+    if len(title) > 200:
+        return None
+    move = PRICE_CROSSING.fullmatch(title)
+    if not move:
+        return None
+    amount = move["level"].replace(",", "")
+    currency = move["currency"] or "usd"
+    if len(amount) > 16 or (move["dollar"] and currency in {"usdt", "usdc"}):
+        return None
+    currency = "usd" if currency in {"美元", "美金"} else currency
+    scale = {"万": 10_000, "k": 1_000, "m": 1_000_000}.get(move["scale"], 1)
+    price = (Decimal(amount) * scale).normalize()
+    if price <= 0:
+        return None
+    crossing = "below" if " ".join(move["crossing"].split()) in PRICE_BREAK_BELOW else "above"
+    period, rate = "", ""
+    if move["change"]:
+        change = PRICE_CHANGE.fullmatch(move["change"].strip())
+        if not change or (change["period"] and change["english"]):
+            return None
+        word = change["direction"]
+        signed = change["value"].replace("−", "-")
+        down = "跌" in word or word == "down"
+        if (down and signed.startswith("+")) or (not down and signed.startswith("-")):
+            return None
+        value = Decimal(signed).copy_abs().normalize()
+        rate = ("-" if down else "+") + str(value)
+        period = change["period"] or change["english"] or ""
+        period = "24h" if "24" in period else "intraday" if period else "unspecified"
+    fields = (PRICE_MARKET_ASSETS[move["asset"]], crossing, str(price), currency, period, rate)
+    return {"fingerprint": digest("price-crossing:" + "|".join(fields)),
+            "source": digest("source:" + normalize(article.source)), "published": article.published}
+
+
+def same_price_move(left, right):
+    return (left["fingerprint"] == right["fingerprint"] and left["source"] != right["source"]
+            and abs(left["published"] - right["published"]) <= MATCH_PRICE_WINDOW)
+
+
+def valid_price_move(value):
+    return (isinstance(value, dict) and value.keys() == {"fingerprint", "source", "published"}
+            and type(value["published"]) is int
+            and all(isinstance(value[key], str) and DIGEST.fullmatch(value[key]) for key in ("fingerprint", "source")))
+
+
 def group_news(candidates):
     groups = []
     for article, keywords in candidates:
         keys, headline = set(article_keys(article)), headline_key(article)
         headlines = {headline: [article.published]} if headline else {}
         body = short_news_body(article)
-        item = NewsGroup(article, keys, headlines, {article.source}, keywords, body=body)
+        price_move = price_move_fingerprint(article)
+        item = NewsGroup(article, keys, headlines, {article.source}, keywords, body=body, price_move=price_move)
         matches = [group for group in groups if keys & group.keys
                    or recent_headline(group.headlines, headline, article.published)]
         if not matches:
-            # Compare only the first report of a group so estimates do not chain across different events.
-            match = next((group for group in groups if body and group.body and same_short_news(group.body, body)), None)
-            if match is None:
-                groups.append(item)
+            # Compare the first report only to avoid chaining separate events across time.
+            for group in groups:
+                if price_move and group.price_move and same_price_move(group.price_move, price_move):
+                    group.price_repeats += article.source not in group.sources
+                elif body and group.body and same_short_news(group.body, body):
+                    group.body_repeats += article.source not in group.sources
+                else:
+                    continue
+                group.absorb(item)
+                break
             else:
-                if article.source not in match.sources:
-                    match.body_repeats += 1
-                match.absorb(item)
+                groups.append(item)
             continue
         first = matches[0]
         first.absorb(item)
@@ -445,6 +523,8 @@ def read_state(path):
             raise ValueError("状态文件的标题指纹无效")
         if "body" in record and not valid_body_receipt(record["body"]):
             raise ValueError("状态文件的正文指纹无效")
+        if "price_move" in record and not valid_price_move(record["price_move"]):
+            raise ValueError("状态文件的价格事件指纹无效")
     queue = state.get("telegram_cleanup", [])
     if not isinstance(queue, list) or not all(valid_cleanup_receipt(item) for item in queue):
         raise ValueError("Telegram 清理队列无效")
@@ -463,8 +543,9 @@ def prune(state, now):
     for index in range(len(records) - 1, -1, -1):
         record = records[index]
         budget -= len(record["keys"]) * 67 + 180
-        if "body" in record:
-            budget -= len(json.dumps(record["body"], ensure_ascii=True)) + 12
+        for key in ("body", "price_move"):
+            if key in record:
+                budget -= len(json.dumps(record[key], ensure_ascii=True)) + len(key) + 8
         if budget < 0:
             records = records[index + 1:]
             break
@@ -704,12 +785,16 @@ def run(args, token, chat_id):
     seen = {key for record in state["records"] for key in record["keys"]}
     delivered_headlines = {}
     delivered_bodies = {}
+    delivered_prices = {}
     for record in state["records"]:
         if record.get("headline"):
             delivered_headlines.setdefault(record["headline"], []).append(record["published"])
         if record.get("body"):
             body = record["body"]
             delivered_bodies.setdefault(body["fingerprint"], []).append(body)
+        if record.get("price_move"):
+            price_move = record["price_move"]
+            delivered_prices.setdefault(price_move["fingerprint"], []).append(price_move)
     candidates = []
     available = 0
     failed_sources = []
@@ -750,6 +835,7 @@ def run(args, token, chat_id):
         save_state(args.state, state)
     published_count, failed_count, repeats = 0, 0, 0
     body_merges = body_history_skips = 0
+    price_merges = price_history_skips = 0
     next_send = 0.0
     with requests.Session() as session:
         groups = group_news(candidates)
@@ -758,6 +844,11 @@ def run(args, token, chat_id):
             if seen & group.keys or any(recent_headline(delivered_headlines, key, stamp)
                                         for key, stamps in group.headlines.items() for stamp in stamps):
                 continue
+            if group.price_move:
+                earlier = delivered_prices.get(group.price_move["fingerprint"], ())
+                if any(same_price_move(previous, group.price_move) for previous in earlier):
+                    price_history_skips += 1
+                    continue
             if group.body:
                 current_body = group.body.receipt
                 if any(compatible_body(previous, current_body)
@@ -770,6 +861,7 @@ def run(args, token, chat_id):
                 published_count += 1
                 repeats += len(group.sources) - 1
                 body_merges += group.body_repeats
+                price_merges += group.price_repeats
                 continue
 
             if published_count >= limit:
@@ -788,6 +880,8 @@ def run(args, token, chat_id):
                 record.update(headline=headline, published=article.published)
             if group.body:
                 record["body"] = group.body.receipt
+            if group.price_move:
+                record["price_move"] = group.price_move
             # 发送前先落盘。进程中断后优先避免二次发送同一条消息。
             state["records"].append(record)
             save_state(args.state, state)
@@ -811,12 +905,14 @@ def run(args, token, chat_id):
                 published_count += 1
                 repeats += len(group.sources) - 1
                 body_merges += group.body_repeats
+                price_merges += group.price_repeats
                 LOG.info("已推送｜%s｜%s", article.source, article.title[:140])
 
-    LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜合并跨源重复 %d｜正文合并 %d｜正文跨轮跳过 %d｜推送异常 %d｜状态记录 %d",
+    LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜合并跨源重复 %d｜正文合并 %d｜正文跨轮跳过 %d｜"
+             "价格事件合并 %d｜价格事件跨轮跳过 %d｜推送异常 %d｜状态记录 %d",
              available, len(feeds), "预览" if args.dry_run else "已推送",
-             published_count, repeats, body_merges, body_history_skips, failed_count, len(state["records"]),
-             extra={"public_summary": True})
+             published_count, repeats, body_merges, body_history_skips, price_merges, price_history_skips,
+             failed_count, len(state["records"]), extra={"public_summary": True})
     return 1 if not available or failed_count or not cleanup_ok else 0
 
 
