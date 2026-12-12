@@ -86,7 +86,7 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-          TELEGRAM_TOPIC_ID: ${{ secrets.TELEGRAM_TOPIC_ID }}
+          TELEGRAM_TOPIC_ID: ${{ secrets.THREAD_ID_MCF }}
         run: |
           if python news.py --summaries-only --check-telegram; then
             echo 'Telegram group permissions verified. No message sent.'
@@ -103,7 +103,7 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-          TELEGRAM_TOPIC_ID: ${{ secrets.TELEGRAM_TOPIC_ID }}
+          TELEGRAM_TOPIC_ID: ${{ secrets.THREAD_ID_MCF }}
         # Leave time in the job for saving private state after a collector timeout.
         run: timeout --kill-after=10s 5m python news.py --summaries-only --config "$RUNNER_TEMP/news-private/data/config.json" --state "$RUNNER_TEMP/news-private/sent_ids.json"
 
