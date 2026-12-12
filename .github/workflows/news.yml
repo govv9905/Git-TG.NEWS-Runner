@@ -92,7 +92,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN_BC }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           TELEGRAM_TOPIC_ID: ${{ secrets.THREAD_ID_BC }}
-          MCF_BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          MCF_BOT_TOKEN: ${{ secrets.BOT_TOKEN_NEWS }}
           MCF_TOPIC_ID: ${{ secrets.THREAD_ID_MCF }}
           RUN_MODE: ${{ inputs.mode }}
         shell: bash
@@ -116,7 +116,7 @@ jobs:
       - name: Telegram read-only check
         if: inputs.mode == 'telegram-check'
         env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN_NEWS }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           TELEGRAM_TOPIC_ID: ${{ secrets.THREAD_ID_MCF }}
         run: |
@@ -131,7 +131,7 @@ jobs:
         id: collect
         if: inputs.mode == 'collect' && steps.restore.outcome == 'success'
         env:
-          BOT_TOKEN: ${{ secrets[matrix.route == 'bc' && 'BOT_TOKEN_BC' || 'BOT_TOKEN'] }}
+          BOT_TOKEN: ${{ secrets[matrix.route == 'bc' && 'BOT_TOKEN_BC' || 'BOT_TOKEN_NEWS'] }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           TELEGRAM_TOPIC_ID: ${{ secrets[matrix.route == 'bc' && 'THREAD_ID_BC' || 'THREAD_ID_MCF'] }}
         # Leave time in the job for saving private state after a collector timeout.
