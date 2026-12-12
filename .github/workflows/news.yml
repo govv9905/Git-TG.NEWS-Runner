@@ -1,13 +1,11 @@
 name: Git-TG.NEWS
 on:
-  schedule:
-    - cron: '*/10 * * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Preview RSS, check Telegram access, or run the collector'
+        description: 'Preview a collector, check Telegram access, or collect on all enabled routes'
         type: choice
-        options: [rss-preview, telegram-check, collect]
+        options: [rss-preview, telegram-check, bc-preview, collect]
         default: rss-preview
 permissions:
   contents: read
@@ -16,6 +14,15 @@ concurrency:
   cancel-in-progress: false
 jobs:
   news:
+    name: ${{ matrix.route == 'bc' && 'BC collector' || 'news' }}
+    if: inputs.mode != 'collect' || vars.NEWS_ENABLED == 'true' || vars.BC_ENABLED == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        route: ${{ fromJSON(inputs.mode == 'bc-preview' && '["bc"]' || (inputs.mode == 'collect' && vars.BC_ENABLED == 'true' && (vars.NEWS_ENABLED == 'true' && '["mcf","bc"]' || '["bc"]')) || '["mcf"]') }}
+    env:
+      CONFIG_FILE: ${{ matrix.route == 'bc' && 'bc-config.json' || 'config.json' }}
+      STATE_BRANCH: ${{ matrix.route == 'bc' && 'bc-state' || 'news-state' }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -34,9 +41,7 @@ jobs:
 
       - name: Restore private configuration and delivery state
         id: restore
-        if: >-
-          inputs.mode != 'telegram-check' &&
-          (inputs.mode == 'rss-preview' || vars.NEWS_ENABLED == 'true')
+        if: inputs.mode != 'telegram-check'
         env:
           PRIVATE_KEY: ${{ secrets.DATA_REPO_KEY }}
           DATA_REMOTE: ${{ secrets.DATA_REPO_REMOTE }}
@@ -68,18 +73,45 @@ jobs:
             echo '::error::Private configuration could not be retrieved.'
             exit 1
           fi
-          if ! git -C "$secret_dir/data" fetch --quiet --no-tags origin refs/heads/news-state:refs/remotes/origin/news-state 2>/dev/null; then
+          if ! git -C "$secret_dir/data" fetch --quiet --no-tags origin "refs/heads/$STATE_BRANCH:refs/remotes/origin/$STATE_BRANCH" 2>/dev/null; then
             echo '::error::Private delivery state could not be retrieved.'
             exit 1
           fi
-          git -C "$secret_dir/data" show refs/remotes/origin/news-state:sent_ids.json > "$secret_dir/sent_ids.json"
-          test -s "$secret_dir/data/config.json"
+          git -C "$secret_dir/data" show "refs/remotes/origin/$STATE_BRANCH:sent_ids.json" > "$secret_dir/sent_ids.json"
+          test -s "$secret_dir/data/$CONFIG_FILE"
           test -s "$secret_dir/sent_ids.json"
           echo 'Private configuration and delivery state retrieved.'
 
       - name: RSS preview
-        if: inputs.mode == 'rss-preview'
-        run: python news.py --summaries-only --dry-run --config "$RUNNER_TEMP/news-private/data/config.json" --state "$RUNNER_TEMP/news-private/sent_ids.json"
+        if: inputs.mode == 'rss-preview' || inputs.mode == 'bc-preview'
+        run: python news.py --summaries-only --dry-run --config "$RUNNER_TEMP/news-private/data/$CONFIG_FILE" --state "$RUNNER_TEMP/news-private/sent_ids.json"
+
+      - name: Verify independent BC routing
+        if: matrix.route == 'bc'
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN_BC }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          TELEGRAM_TOPIC_ID: ${{ secrets.THREAD_ID_BC }}
+          MCF_BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          MCF_TOPIC_ID: ${{ secrets.THREAD_ID_MCF }}
+          RUN_MODE: ${{ inputs.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ||
+                ! "$MCF_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ||
+                "${BOT_TOKEN%%:*}" == "${MCF_BOT_TOKEN%%:*}" ||
+                ! "$TELEGRAM_TOPIC_ID" =~ ^[1-9][0-9]{0,9}$ ||
+                ! "$MCF_TOPIC_ID" =~ ^[1-9][0-9]{0,9}$ ||
+                "$TELEGRAM_TOPIC_ID" == "$MCF_TOPIC_ID" ||
+                "$TELEGRAM_TOPIC_ID" == '1' ]]; then
+            echo '::error::BC requires a separate Bot and a separate non-General topic.'
+            exit 1
+          fi
+          echo 'BC and MCF use different Bots and different Telegram topics.'
+          if [[ "$RUN_MODE" == 'bc-preview' ]]; then
+            python news.py --summaries-only --probe-topic
+          fi
 
       - name: Telegram read-only check
         if: inputs.mode == 'telegram-check'
@@ -97,15 +129,13 @@ jobs:
 
       - name: Collect and send
         id: collect
-        if: >-
-          steps.restore.outcome == 'success' && vars.NEWS_ENABLED == 'true' &&
-          (github.event_name == 'schedule' || inputs.mode == 'collect')
+        if: inputs.mode == 'collect' && steps.restore.outcome == 'success'
         env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          BOT_TOKEN: ${{ secrets[matrix.route == 'bc' && 'BOT_TOKEN_BC' || 'BOT_TOKEN'] }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
-          TELEGRAM_TOPIC_ID: ${{ secrets.THREAD_ID_MCF }}
+          TELEGRAM_TOPIC_ID: ${{ secrets[matrix.route == 'bc' && 'THREAD_ID_BC' || 'THREAD_ID_MCF'] }}
         # Leave time in the job for saving private state after a collector timeout.
-        run: timeout --kill-after=10s 5m python news.py --summaries-only --config "$RUNNER_TEMP/news-private/data/config.json" --state "$RUNNER_TEMP/news-private/sent_ids.json"
+        run: timeout --kill-after=10s 5m python news.py --summaries-only --config "$RUNNER_TEMP/news-private/data/$CONFIG_FILE" --state "$RUNNER_TEMP/news-private/sent_ids.json"
 
       - name: Save private delivery state
         if: always() && steps.restore.outcome == 'success' && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure')
@@ -115,14 +145,14 @@ jobs:
           secret_dir="$RUNNER_TEMP/news-private"
           export GIT_SSH_COMMAND="ssh -F $secret_dir/ssh-config"
           cd "$secret_dir/data"
-          base=refs/remotes/origin/news-state
+          base="refs/remotes/origin/$STATE_BRANCH"
           blob=$(git hash-object -w -- "$secret_dir/sent_ids.json")
           tree=$(printf '100644 blob %s\tsent_ids.json\n' "$blob" | git mktree)
           if [[ "$tree" != "$(git rev-parse "$base^{tree}")" ]]; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             commit=$(git commit-tree "$tree" -p "$base" -m 'Update news delivery state')
-            if ! git push --quiet origin "$commit:refs/heads/news-state" 2>/dev/null; then
+            if ! git push --quiet origin "$commit:refs/heads/$STATE_BRANCH" 2>/dev/null; then
               echo '::error::Could not save private delivery state.'
               exit 1
             fi

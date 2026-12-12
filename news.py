@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -110,6 +111,7 @@ TIMEOUT = (5, 12)
 ATTEMPTS = 3
 DIGEST = re.compile(r"[0-9a-f]{64}")
 TRACKING = {"fbclid", "gclid", "msclkid", "igshid"}
+TELEGRAM_FEED = re.compile(r"https://t\.me/s/([A-Za-z0-9_]{5,32})/?")
 
 
 @dataclass(frozen=True)
@@ -268,13 +270,74 @@ def fetch_feed(feed):
     return [] if empty else None
 
 
+class TelegramChannelFeed(HTMLParser):
+    def __init__(self, source, channel):
+        super().__init__()
+        self.source = source
+        self.post_url = re.compile(rf"{re.escape(channel)}/[1-9][0-9]*", re.IGNORECASE)
+        self.articles = []
+        self.post = ""
+        self.timestamp = ""
+        self.fragments = []
+        self.depth = 0
+
+    def finish_post(self):
+        lines = [plain(line) for line in "".join(self.fragments).splitlines()]
+        lines = [line for line in lines if line and not line.startswith(("https://", "http://"))]
+        if not (self.post and self.timestamp and lines):
+            return
+        try:
+            published = datetime.fromisoformat(self.timestamp)
+            if published.tzinfo is None:
+                return
+        except ValueError:
+            return
+        summary = " ".join(lines)
+        # If the first line is only a label or emoji, include the next line in the title.
+        title = lines[0] if len(lines[0]) >= 30 else " ".join(lines[:2])
+        self.articles.append(Article(
+            self.source, title[:500], summary, f"https://t.me/{self.post}", int(published.timestamp()),
+        ))
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        if tag == "div" and self.post_url.fullmatch(attrs.get("data-post") or ""):
+            self.finish_post()
+            self.post = attrs["data-post"]
+            self.timestamp = ""
+            self.fragments = []
+            self.depth = 0
+        if not self.post:
+            return
+        if tag == "div":
+            if self.depth:
+                self.depth += 1
+            elif "tgme_widget_message_text" in classes:
+                self.depth = 1
+        elif tag == "br" and self.depth:
+            self.fragments.append("\n")
+        elif tag == "time" and not self.depth and "time" in classes:
+            self.timestamp = attrs.get("datetime") or ""
+
+    def handle_endtag(self, tag):
+        if tag == "div" and self.depth:
+            self.depth -= 1
+
+    def handle_data(self, data):
+        if self.depth:
+            self.fragments.append(data)
+
+
 def fetch_feed_url(feed, url):
+    telegram_feed = TELEGRAM_FEED.fullmatch(url)
     for attempt in range(ATTEMPTS):
         delay = 2 ** attempt
         try:
-            with requests.get(url, timeout=TIMEOUT, stream=True, headers={
+            with requests.get(url, timeout=TIMEOUT, stream=True, allow_redirects=not telegram_feed, headers={
                 "User-Agent": "Git-TG.NEWS/1.0",
-                "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.2",
+                "Accept": ("text/html" if telegram_feed else
+                           "application/rss+xml, application/atom+xml, application/xml, text/xml, */*;q=0.2"),
             }) as response:
                 status = response.status_code
                 if status in (408, 425, 429, 500, 502, 503, 504):
@@ -294,6 +357,16 @@ def fetch_feed_url(feed, url):
                         if len(data) > MAX_FEED_BYTES:
                             LOG.warning("%s｜RSS 响应超过 5 MiB", feed.name)
                             return None
+                    if telegram_feed:
+                        parser = TelegramChannelFeed(feed.name, telegram_feed.group(1))
+                        parser.feed(data.decode("utf-8", errors="replace"))
+                        parser.close()
+                        parser.finish_post()
+                        if not parser.articles:
+                            LOG.warning("%s｜未从频道预览读取到带时间的文本消息", feed.name)
+                            return None
+                        LOG.info("%s｜读取 %d 条可用消息", feed.name, len(parser.articles))
+                        return parser.articles
                     parsed = feedparser.parse(bytes(data), sanitize_html=True)
                     if not parsed.version or (parsed.bozo and not parsed.entries):
                         LOG.warning("%s｜响应不是可用的 RSS/Atom", feed.name)
@@ -845,6 +918,14 @@ def diagnose_telegram(args, token, chat_id, topic_id=None):
         if not allowed:
             raise DeliveryError("Bot 未加入目标群，或群权限禁止它发送文字")
         LOG.info("Telegram 检查通过｜Bot 身份、目标群和发言权限正常")
+        if args.probe_topic:
+            # Telegram validates the target for this transient action without posting a message.
+            result = telegram_query(session, token, "sendChatAction", {
+                "chat_id": chat["id"], "message_thread_id": topic_id, "action": "typing",
+            })
+            if result is not True:
+                raise DeliveryError("Telegram 未确认目标话题连通")
+            LOG.info("BC 话题探测通过｜无消息发送", extra={"public_summary": True})
         if args.test_telegram:
             send_telegram_text(session, token, chat["id"], "Git-TG.NEWS 连通性测试｜这是一条测试消息。",
                                topic_id=topic_id)
@@ -1017,6 +1098,7 @@ def main():
     mode.add_argument("--dry-run", action="store_true", help="预览匹配项，跳过推送与状态写入")
     mode.add_argument("--find-chat", action="store_true", help="在本地核对测试命令，获取群和话题 ID")
     mode.add_argument("--check-telegram", action="store_true", help="只读检查 Bot、目标群和发言权限")
+    mode.add_argument("--probe-topic", action="store_true", help="验证指定话题，仅发送短暂输入状态")
     mode.add_argument("--test-telegram", action="store_true", help="向配置的 Telegram 群或话题发送一条测试消息")
     parser.add_argument("--summaries-only", action="store_true", help="公开运行仅显示汇总和脱敏诊断")
     args = parser.parse_args()
@@ -1047,8 +1129,11 @@ def main():
                 LOG.error("TELEGRAM_TOPIC_ID 必须是有效的正整数", extra={"public_summary": True})
                 return 2
             topic_id = int(topic)
+    if args.probe_topic and (topic_id is None or topic_id == 1):
+        LOG.error("话题探测必须指定非通用话题", extra={"public_summary": True})
+        return 2
     try:
-        if args.find_chat or args.check_telegram or args.test_telegram:
+        if args.find_chat or args.check_telegram or args.probe_topic or args.test_telegram:
             return diagnose_telegram(args, token, chat_id, topic_id=topic_id)
         with nullcontext() if args.dry_run else state_lock(args.state):
             return run(args, token, chat_id, topic_id=topic_id)
