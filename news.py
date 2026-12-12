@@ -649,8 +649,10 @@ def telegram_text(group, matcher):
             f"\n关键词 {keywords}｜重复次数 {repeats}")
 
 
-def send_telegram_text(session, token, chat_id, text):
+def send_telegram_text(session, token, chat_id, text, topic_id=None):
     body = {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}}
+    if topic_id is not None:
+        body["message_thread_id"] = topic_id
     for attempt in range(ATTEMPTS):
         try:
             response = session.post(
@@ -679,6 +681,8 @@ def send_telegram_text(session, token, chat_id, text):
                     continue
                 if (status == 200 and payload.get("ok") is not False) or status >= 500:
                     raise DeliveryError(f"Telegram 返回 HTTP {status}，送达状态未知", uncertain=True, stop=True)
+                if topic_id is not None and status == 400:
+                    raise DeliveryError("Telegram 拒绝话题推送（HTTP 400），请核对群组、话题 ID 和话题状态", stop=True)
                 raise DeliveryError(f"Telegram 拒绝请求（HTTP {status}）", stop=True)
         except requests.exceptions.ConnectTimeout:
             if attempt + 1 == ATTEMPTS:
@@ -789,6 +793,7 @@ def discover_group(session, token, username):
     if not isinstance(updates, list):
         raise DeliveryError("Telegram getUpdates 未返回更新列表")
     group_ids = set()
+    topic_ids = set()
     for update in updates:
         message = update.get("message") or {}
         chat = message.get("chat") or {}
@@ -798,6 +803,8 @@ def discover_group(session, token, username):
                 and type(date) is int and -60 <= time.time() - date <= 600
                 and value.strip().casefold() == command.casefold()):
             group_ids.add(chat["id"])
+            topic = message.get("message_thread_id") if message.get("is_topic_message") is True else None
+            topic_ids.add(topic if type(topic) is int and topic > 0 else None)
     if len(group_ids) > 1:
         raise DeliveryError("多个群在近 10 分钟内发送了测试命令，无法确认唯一群组")
     if not group_ids:
@@ -805,10 +812,14 @@ def discover_group(session, token, username):
         return 1
     # 仅在本地交互终端显示 ID，Actions 中禁用此模式。
     print(f"CHAT_ID={group_ids.pop()}")
+    if len(topic_ids) == 1 and None not in topic_ids:
+        print(f"TELEGRAM_TOPIC_ID={topic_ids.pop()}")
+    elif len(topic_ids) > 1:
+        LOG.info("发现多个话题中的测试命令，请使用目标话题的链接确认话题 ID。")
     return 0
 
 
-def diagnose_telegram(args, token, chat_id):
+def diagnose_telegram(args, token, chat_id, topic_id=None):
     with requests.Session() as session:
         bot = telegram_query(session, token, "getMe")
         if not isinstance(bot, dict) or type(bot.get("id")) is not int or bot.get("is_bot") is not True:
@@ -818,6 +829,8 @@ def diagnose_telegram(args, token, chat_id):
         chat = telegram_query(session, token, "getChat", {"chat_id": chat_id})
         if not isinstance(chat, dict) or chat.get("type") not in ("group", "supergroup") or type(chat.get("id")) is not int:
             raise DeliveryError("测试目标须为 Telegram 群组或超级群组")
+        if topic_id is not None and chat.get("is_forum") is not True:
+            raise DeliveryError("已配置 TELEGRAM_TOPIC_ID，目标群组需要开启话题功能")
         member = telegram_query(session, token, "getChatMember", {"chat_id": chat["id"], "user_id": bot["id"]})
         if not isinstance(member, dict):
             raise DeliveryError("无法核实 Bot 在目标群组的成员状态")
@@ -833,12 +846,13 @@ def diagnose_telegram(args, token, chat_id):
             raise DeliveryError("Bot 未加入目标群，或群权限禁止它发送文字")
         LOG.info("Telegram 检查通过｜Bot 身份、目标群和发言权限正常")
         if args.test_telegram:
-            send_telegram_text(session, token, chat["id"], "Git-TG.NEWS 连通性测试｜这是一条测试消息。")
+            send_telegram_text(session, token, chat["id"], "Git-TG.NEWS 连通性测试｜这是一条测试消息。",
+                               topic_id=topic_id)
             LOG.info("Telegram 已确认接收 1 条测试消息")
     return 0
 
 
-def run(args, token, chat_id):
+def run(args, token, chat_id, topic_id=None):
     feeds, matches, backfill, age, limit, retention = read_config(args.config)
     now = int(time.time())
     state = read_state(args.state)
@@ -961,12 +975,15 @@ def run(args, token, chat_id):
             state["records"].append(record)
             save_state(args.state, state)
             try:
-                sent = send_telegram_text(session, token, chat_id, message)
+                sent = send_telegram_text(session, token, chat_id, message, topic_id=topic_id)
             except DeliveryError as error:
                 if not error.uncertain:
                     state["records"].remove(record)
                     save_state(args.state, state)
-                LOG.error("%s｜%s", article.source, error)
+                if topic_id is not None:
+                    LOG.error("Telegram 话题推送失败｜%s", error, extra={"public_summary": True})
+                else:
+                    LOG.error("%s｜%s", article.source, error)
                 failed_count += 1
                 if error.stop:
                     break
@@ -998,9 +1015,9 @@ def main():
     parser.add_argument("--state", type=Path, default=ROOT / ".state" / "sent_ids.json", help="去重状态文件")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="预览匹配项，跳过推送与状态写入")
-    mode.add_argument("--find-chat", action="store_true", help="在本地核对目标群发送的测试命令，获取群 ID")
+    mode.add_argument("--find-chat", action="store_true", help="在本地核对测试命令，获取群和话题 ID")
     mode.add_argument("--check-telegram", action="store_true", help="只读检查 Bot、目标群和发言权限")
-    mode.add_argument("--test-telegram", action="store_true", help="向配置的 Telegram 群发送一条测试消息")
+    mode.add_argument("--test-telegram", action="store_true", help="向配置的 Telegram 群或话题发送一条测试消息")
     parser.add_argument("--summaries-only", action="store_true", help="公开运行仅显示汇总和脱敏诊断")
     args = parser.parse_args()
 
@@ -1022,13 +1039,21 @@ def main():
     if not (args.dry_run or args.find_chat) and not re.fullmatch(r"-?[0-9]+|@[A-Za-z0-9_]+", chat_id):
         LOG.error("CHAT_ID 缺失或格式有误", extra={"public_summary": True})
         return 2
+    topic_id = None
+    if not (args.dry_run or args.find_chat):
+        topic = (os.environ.get("TELEGRAM_TOPIC_ID") or "").strip()
+        if topic:
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", topic) or int(topic) >= 2 ** 31:
+                LOG.error("TELEGRAM_TOPIC_ID 必须是有效的正整数", extra={"public_summary": True})
+                return 2
+            topic_id = int(topic)
     try:
         if args.find_chat or args.check_telegram or args.test_telegram:
-            return diagnose_telegram(args, token, chat_id)
+            return diagnose_telegram(args, token, chat_id, topic_id=topic_id)
         with nullcontext() if args.dry_run else state_lock(args.state):
-            return run(args, token, chat_id)
+            return run(args, token, chat_id, topic_id=topic_id)
     except DeliveryError as error:
-        LOG.error("%s", error)
+        LOG.error("%s", error, extra={"public_summary": True})
         return 1
     except (OSError, ValueError) as error:
         if args.summaries_only:
