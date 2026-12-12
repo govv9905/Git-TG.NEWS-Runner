@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -112,6 +112,16 @@ ATTEMPTS = 3
 DIGEST = re.compile(r"[0-9a-f]{64}")
 TRACKING = {"fbclid", "gclid", "msclkid", "igshid"}
 TELEGRAM_FEED = re.compile(r"https://t\.me/s/([A-Za-z0-9_]{5,32})/?")
+HYPERLIQUID_INFO = "https://api.hyperliquid.xyz/info"
+BYBIT_SUMMARY = "https://marketlight.ai/bt/api/public/liquidations/summary?hours=1"
+MARKET_FEEDS = {"hyperliquid": HYPERLIQUID_INFO, "bybit_summary": BYBIT_SUMMARY}
+WALLET_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
+MARKET_SYMBOLS = {"BTC", "ETH", "SOL", "HYPE"}
+POSITION_ACTIONS = {
+    "Open Long": "建仓多仓", "Open Short": "建仓空仓",
+    "Close Long": "平仓多仓", "Close Short": "平仓空仓",
+    "Long > Short": "平仓后转空", "Short > Long": "平仓后转多",
+}
 
 
 @dataclass(frozen=True)
@@ -120,6 +130,10 @@ class Feed:
     url: str
     fallback_urls: tuple[str, ...] = ()
     source_page: str | None = None
+    kind: str = "feed"
+    wallets: tuple[str, ...] = ()
+    min_usd: int = 0
+    extra_keywords: tuple[tuple[str, re.Pattern], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -130,6 +144,7 @@ class Article:
     link: str
     published: int
     has_article_link: bool = True
+    event_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -226,9 +241,30 @@ def read_config(path):
         source_page = source.get("source_page")
         if source_page is not None and not web_url(source_page):
             raise ValueError("source_page 必须是有效的 HTTP(S) 来源栏目地址")
+        kind = source.get("type", "feed")
+        if not isinstance(kind, str) or (kind != "feed" and kind not in MARKET_FEEDS):
+            raise ValueError("未知的订阅类型")
+        words_for_source = source.get("extra_keywords", [])
+        if not isinstance(words_for_source, list) or not all(isinstance(w, str) and plain(w) for w in words_for_source):
+            raise ValueError("extra_keywords 必须是非空字符串的列表")
+        extra_matcher = make_matcher(words_for_source) if words_for_source else ()
+        min_usd = source.get("min_usd", 0)
+        wallets = source.get("wallets", [])
+        if not isinstance(wallets, list):
+            raise ValueError("wallets 必须是地址列表")
+        if kind in MARKET_FEEDS:
+            if url != MARKET_FEEDS[kind] or fallbacks or type(min_usd) is not int or not 1 <= min_usd <= 10**10:
+                raise ValueError("结构化数据源需使用指定接口，并设置有效的美元阈值")
+        if kind == "hyperliquid":
+            if (not 1 <= len(wallets) <= 8
+                    or not all(isinstance(w, str) and WALLET_ADDRESS.fullmatch(w) for w in wallets)):
+                raise ValueError("Hyperliquid 需要 1–8 个公开钱包地址")
+        elif wallets:
+            raise ValueError("wallets 仅用于 Hyperliquid")
         if url not in seen:
             seen.add(url)
-            feeds.append(Feed(plain(name)[:100], url, fallbacks, source_page))
+            feeds.append(Feed(plain(name)[:100], url, fallbacks, source_page, kind,
+                              tuple(dict.fromkeys(wallet.lower() for wallet in wallets)), min_usd, extra_matcher))
     words = config.get("keywords")
     if not isinstance(words, list) or not all(isinstance(w, str) for w in words):
         raise ValueError("keywords 必须是字符串列表")
@@ -258,6 +294,10 @@ def retry_after(raw):
 
 
 def fetch_feed(feed):
+    if feed.kind == "hyperliquid":
+        return fetch_hyperliquid(feed)
+    if feed.kind == "bybit_summary":
+        return fetch_bybit_summary(feed)
     empty = False
     for index, url in enumerate((feed.url, *feed.fallback_urls)):
         if index:
@@ -409,11 +449,140 @@ def fetch_feed_url(feed, url):
     return None
 
 
+def public_market_json(method, url, *, payload=None):
+    for attempt in range(2):
+        try:
+            with requests.request(method, url, json=payload, timeout=(4, 8),
+                                  allow_redirects=False, stream=True,
+                                  headers={"Accept": "application/json", "User-Agent": "Git-TG.NEWS/1.0"}) as response:
+                if response.status_code == 200:
+                    data = bytearray()
+                    for chunk in response.iter_content(chunk_size=32768):
+                        data.extend(chunk)
+                        if len(data) > MAX_FEED_BYTES:
+                            return None
+                    return json.loads(data)
+                if response.status_code not in (408, 429, 500, 502, 503, 504):
+                    return None
+                limit = retry_after(response.headers.get("Retry-After"))
+                if limit is not None and limit > 2:
+                    return None
+        except (requests.RequestException, ValueError):
+            pass
+        if attempt == 0:
+            time.sleep(2)
+    return None
+
+
+def market_amount(value):
+    if type(value) not in (str, int, float) or len(str(value)) > 40:
+        return None
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return amount if amount.is_finite() and 0 <= amount <= 10**13 else None
+
+
+def hyperliquid_fills(wallet, start, end):
+    intervals = [(start, end)]
+    fills = []
+    for _ in range(7):
+        first, last = intervals.pop()
+        payload = {"type": "userFillsByTime", "user": wallet, "startTime": first, "endTime": last}
+        page = public_market_json("POST", HYPERLIQUID_INFO, payload=payload)
+        if not isinstance(page, list):
+            return None
+        if len(page) < 2000:
+            fills.extend(page)
+            if not intervals:
+                return fills
+        elif last - first > 60_000:
+            # Split a capped page by time; keep a fixed request budget per wallet per run.
+            middle = (first + last) // 2
+            intervals.extend(((first, middle), (middle + 1, last)))
+        else:
+            return None
+    return None
+
+
+def hyperliquid_articles(feed, wallet, fills):
+    orders = {}
+    seen = set()
+    for fill in fills:
+        if not isinstance(fill, dict):
+            continue
+        trade_id, order_id, stamp = (fill.get(key) for key in ("tid", "oid", "time"))
+        coin, direction = fill.get("coin"), fill.get("dir")
+        if (not isinstance(coin, str) or coin not in MARKET_SYMBOLS or not isinstance(direction, str)
+                or direction not in POSITION_ACTIONS or any(type(v) is not int or v <= 0 for v in (trade_id, order_id, stamp))
+                or trade_id in seen):
+            continue
+        price, size = market_amount(fill.get("px")), market_amount(fill.get("sz"))
+        if not price or not size:
+            continue
+        seen.add(trade_id)
+        liq = fill.get("liquidation")
+        is_liquidated = isinstance(liq, dict) and str(liq.get("liquidatedUser", "")).lower() == wallet
+        action = POSITION_ACTIONS[direction]
+        if is_liquidated:
+            action = {"Close Long": "清算多仓", "Close Short": "清算空仓"}.get(direction, "清算")
+        key = order_id, coin, action
+        total, latest = orders.get(key, (Decimal(0), 0))
+        orders[key] = total + price * size, max(latest, stamp)
+    for (order_id, coin, action), (total, latest) in orders.items():
+        if total >= feed.min_usd:
+            address = f"{wallet[:8]}…{wallet[-4:]}"
+            title = f"巨鲸 {address} {action} {coin}｜成交名义金额约 {total:,.0f} 美元"
+            url = f"https://app.hyperliquid.xyz/explorer/address/{wallet}"
+            yield Article(feed.name, title, "", url, latest // 1000,
+                          has_article_link=False, event_key=f"hyperliquid:{wallet}:{order_id}:{coin}:{action}")
+
+
+def fetch_hyperliquid(feed):
+    end = int(time.time() * 1000)
+    articles = []
+    available = 0
+    for wallet in feed.wallets:
+        fills = hyperliquid_fills(wallet, end - 2 * 3600 * 1000, end)
+        if fills is not None:
+            available += 1
+            articles.extend(hyperliquid_articles(feed, wallet, fills))
+    if available < len(feed.wallets):
+        LOG.warning("Hyperliquid 钱包可用 %d/%d", available, len(feed.wallets),
+                    extra={"public_summary": True})
+    return articles if available else None
+
+
+def fetch_bybit_summary(feed):
+    data = public_market_json("GET", BYBIT_SUMMARY)
+    if not isinstance(data, dict) or not isinstance(data.get("byExchange"), dict):
+        return None
+    start, end = data.get("fromMs"), data.get("toMs")
+    amounts = data["byExchange"].get("bybit-perp")
+    now = int(time.time())
+    if (type(start) is not int or type(end) is not int or end - start != 3_600_000
+            or not now - 15 * 60 <= end // 1000 <= now + 60 or not isinstance(amounts, dict)):
+        return None
+    longs, shorts = market_amount(amounts.get("long")), market_amount(amounts.get("short"))
+    if longs is None or shorts is None:
+        return None
+    total = longs + shorts
+    if total < feed.min_usd:
+        return []
+    stamp = end // 1000
+    title = f"Bybit 近 1 小时清算约 {total:,.0f} 美元｜多仓 {longs:,.0f}｜空仓 {shorts:,.0f}"
+    return [Article(feed.name, title, "", feed.source_page or "https://marketlight.ai/developers", stamp,
+                    has_article_link=False, event_key=f"bybit-hour:{stamp // 3600}")]
+
+
 def digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def article_keys(article):
+    if article.event_key:
+        return [digest("market:" + article.event_key)]
     title_key = digest(f"title:{normalize(article.title)}:{article.published // 60}")
     if not article.has_article_link:
         return [title_key]
@@ -426,6 +595,8 @@ def article_keys(article):
 
 
 def headline_key(article):
+    if article.event_key:
+        return None
     title = normalize(article.title).rstrip("。.!！?？ ")
     return digest("headline:" + title) if len(title) >= 8 else None
 
@@ -596,8 +767,8 @@ def group_news(candidates):
     for article, keywords in candidates:
         keys, headline = set(article_keys(article)), headline_key(article)
         headlines = {headline: [article.published]} if headline else {}
-        body = short_news_body(article)
-        market_event = market_event_fingerprint(article)
+        body = None if article.event_key else short_news_body(article)
+        market_event = None if article.event_key else market_event_fingerprint(article)
         item = NewsGroup(article, keys, headlines, {article.source}, keywords, body=body, market_event=market_event)
         matches = [group for group in groups if keys & group.keys
                    or recent_headline(group.headlines, headline, article.published)]
@@ -716,7 +887,9 @@ def telegram_text(group, matcher):
     article = group.first
     when = datetime.fromtimestamp(article.published, BEIJING).strftime("%Y-%m-%d %H:%M:%S（北京时间）")
     label = "原文" if article.has_article_link else "来源栏目"
-    keywords = "、".join(word for word, _ in matcher if word in group.keywords)[:500]
+    matched = [word for word, _ in matcher if word in group.keywords]
+    matched.extend(sorted(group.keywords.difference(matched)))
+    keywords = "、".join(matched)[:500]
     repeats = len(group.sources) - 1
     return (f"{article.source}\n{article.title[:500]}\n发布时间 {when}\n{label} {article.link}"
             f"\n关键词 {keywords}｜重复次数 {repeats}")
@@ -994,7 +1167,7 @@ def run(args, token, chat_id, topic_id=None):
                 if not floor <= article.published <= now + 3600:
                     continue
                 text = normalize(article.title + " " + article.summary)
-                keywords = {word for word, pattern in matches if pattern.search(text)}
+                keywords = {word for word, pattern in (*matches, *feed.extra_keywords) if pattern.search(text)}
                 if keywords:
                     candidates.append((article, keywords))
 
