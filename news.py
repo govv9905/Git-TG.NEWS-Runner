@@ -38,7 +38,7 @@ TELEGRAM_DELETE_PER_RUN = 300
 MAX_RECORD_KEYS = 16
 MATCH_TITLE_WINDOW = 6 * 3600
 MATCH_BODY_WINDOW = 8 * 3600
-MARKET_EVENT_WINDOWS = {"price": 3600, "transfer": 30 * 60}
+MARKET_EVENT_WINDOWS = {"price": 3600, "transfer": 30 * 60, "whale_alert_transfer": 30 * 60}
 MIN_BODY_CHARS = 32
 MAX_BODY_CHARS = 650
 BODY_LABEL = re.compile(r"^(?:【(?:快讯|消息|速报|要闻)】|\[(?:快讯|消息|速报|要闻)\])\s*")
@@ -105,6 +105,13 @@ TRANSFER_VALUE = re.compile(
     rf"(?P<dollar>us\$|\$)?\s*(?P<amount>{TRANSFER_AMOUNT})\s*"
     r"(?P<scale>万|亿|million|billion|[mb])?\s*(?P<currency>美元|美金|usd)?"
 )
+WHALE_TRANSACTION_PATH = re.compile(r"/transaction/([a-z0-9-]{2,32})/([A-Za-z0-9]{16,128})/?")
+WHALE_TRANSFER_TITLE = re.compile(
+    rf"^[^\w]*?(?P<quantity>{TRANSFER_AMOUNT})\s*\$(?P<asset>[a-z0-9]{{2,15}})"
+    rf"\s*\(\s*\$?{TRANSFER_AMOUNT}\s+usd\s*\)\s+transferred\s+from\s+"
+    r"(?P<sender>.+?)\s+to\s+(?P<recipient>.+?)\s*[.!。]*$"
+)
+UNKNOWN_WALLET = re.compile(r"(?:unknown(?: new)?|new) wallet")
 DEFAULT_MAX_MESSAGES_PER_RUN = 5
 MAX_FEED_BYTES = 5 * 1024 * 1024
 TIMEOUT = (5, 12)
@@ -145,6 +152,7 @@ class Article:
     published: int
     has_article_link: bool = True
     event_key: str | None = None
+    whale_transaction: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +172,11 @@ class NewsGroup:
     body_repeats: int = 0
     market_event: dict | None = None
     market_repeats: Counter = field(default_factory=Counter)
+    whale_posts: set[str] = field(default_factory=set)
+
+    @property
+    def repeat_count(self):
+        return len(self.sources) - 1 + max(0, len(self.whale_posts) - 1)
 
     def absorb(self, other):
         self.keys.update(other.keys)
@@ -173,6 +186,7 @@ class NewsGroup:
         self.keywords.update(other.keywords)
         self.body_repeats += other.body_repeats
         self.market_repeats.update(other.market_repeats)
+        self.whale_posts.update(other.whale_posts)
 
 
 class DeliveryError(RuntimeError):
@@ -314,6 +328,8 @@ class TelegramChannelFeed(HTMLParser):
     def __init__(self, source, channel):
         super().__init__()
         self.source = source
+        self.whale_alert = channel.casefold() == "whale_alert_io"
+        self.transactions = set()
         self.post_url = re.compile(rf"{re.escape(channel)}/[1-9][0-9]*", re.IGNORECASE)
         self.articles = []
         self.post = ""
@@ -335,8 +351,10 @@ class TelegramChannelFeed(HTMLParser):
         summary = " ".join(lines)
         # If the first line is only a label or emoji, include the next line in the title.
         title = lines[0] if len(lines[0]) >= 30 else " ".join(lines[:2])
+        transaction = next(iter(self.transactions)) if len(self.transactions) == 1 else None
         self.articles.append(Article(
             self.source, title[:500], summary, f"https://t.me/{self.post}", int(published.timestamp()),
+            whale_transaction=transaction,
         ))
 
     def handle_starttag(self, tag, attrs):
@@ -347,6 +365,7 @@ class TelegramChannelFeed(HTMLParser):
             self.post = attrs["data-post"]
             self.timestamp = ""
             self.fragments = []
+            self.transactions.clear()
             self.depth = 0
         if not self.post:
             return
@@ -357,6 +376,17 @@ class TelegramChannelFeed(HTMLParser):
                 self.depth = 1
         elif tag == "br" and self.depth:
             self.fragments.append("\n")
+        elif tag == "a" and self.depth and self.whale_alert:
+            href = attrs.get("href") or ""
+            if web_url(href):
+                parts = urlsplit(href)
+                if parts.scheme == "https" and parts.hostname in {"whale-alert.io", "www.whale-alert.io"}:
+                    identity = WHALE_TRANSACTION_PATH.fullmatch(parts.path)
+                    if identity:
+                        network, txid = identity.groups()
+                        if re.fullmatch(r"(?:0x)?[0-9a-fA-F]{64}", txid):
+                            txid = txid.lower()
+                        self.transactions.add((network, txid))
         elif tag == "time" and not self.depth and "time" in classes:
             self.timestamp = attrs.get("datetime") or ""
 
@@ -591,11 +621,15 @@ def article_keys(article):
     params = sorted((k, v) for k, v in pairs if not k.lower().startswith("utm_") and k.lower() not in TRACKING)
     fragment = parts.fragment if parts.fragment.startswith(("/", "!/")) else ""
     url = urlunsplit((parts.scheme, parts.netloc.lower(), parts.path or "/", urlencode(params), fragment))
-    return [digest("url:" + url), title_key]
+    url_key = digest("url:" + url)
+    if article.whale_transaction:
+        network, txid = article.whale_transaction
+        return [url_key, digest(f"whale-alert-tx:{network}:{txid}")]
+    return [url_key, title_key]
 
 
 def headline_key(article):
-    if article.event_key:
+    if article.event_key or article.whale_transaction:
         return None
     title = normalize(article.title).rstrip("。.!！?？ ")
     return digest("headline:" + title) if len(title) >= 8 else None
@@ -736,7 +770,29 @@ def transfer_fingerprint(article):
             "source": digest("source:" + normalize(article.source)), "published": article.published}
 
 
+def whale_alert_transfer_fingerprint(article):
+    if not article.whale_transaction or len(article.title) > 240:
+        return None
+    transfer = WHALE_TRANSFER_TITLE.fullmatch(normalize(article.title))
+    if not transfer:
+        return None
+    sender, recipient = (" ".join(transfer[key].split()).lstrip("#") for key in ("sender", "recipient"))
+    # Without a named endpoint, repeated quantities alone are too weak a signal.
+    if all(UNKNOWN_WALLET.fullmatch(value) for value in (sender, recipient)):
+        return None
+    quantity = transfer["quantity"].replace(",", "")
+    if len(quantity) > 20 or Decimal(quantity) <= 0:
+        return None
+    network, _ = article.whale_transaction
+    fingerprint = "|".join((network, transfer["asset"], str(Decimal(quantity).normalize()), sender, recipient))
+    return {"kind": "whale_alert_transfer", "fingerprint": digest("whale-alert-transfer:" + fingerprint),
+            "source": digest("source:" + normalize(article.source)), "published": article.published}
+
+
 def market_event_fingerprint(article):
+    whale = whale_alert_transfer_fingerprint(article)
+    if whale:
+        return whale
     price = price_move_fingerprint(article)
     if price:
         return {**price, "kind": "price"}
@@ -746,7 +802,7 @@ def market_event_fingerprint(article):
 
 def same_market_event(left, right):
     return (left["kind"] == right["kind"] and left["fingerprint"] == right["fingerprint"]
-            and left["source"] != right["source"]
+            and (left["kind"] == "whale_alert_transfer" or left["source"] != right["source"])
             and abs(left["published"] - right["published"]) <= MARKET_EVENT_WINDOWS[left["kind"]])
 
 
@@ -769,7 +825,9 @@ def group_news(candidates):
         headlines = {headline: [article.published]} if headline else {}
         body = None if article.event_key else short_news_body(article)
         market_event = None if article.event_key else market_event_fingerprint(article)
-        item = NewsGroup(article, keys, headlines, {article.source}, keywords, body=body, market_event=market_event)
+        whale_posts = {article.link} if article.whale_transaction else set()
+        item = NewsGroup(article, keys, headlines, {article.source}, keywords, body=body,
+                         market_event=market_event, whale_posts=whale_posts)
         matches = [group for group in groups if keys & group.keys
                    or recent_headline(group.headlines, headline, article.published)]
         if not matches:
@@ -890,7 +948,7 @@ def telegram_text(group, matcher):
     matched = [word for word, _ in matcher if word in group.keywords]
     matched.extend(sorted(group.keywords.difference(matched)))
     keywords = "、".join(matched)[:500]
-    repeats = len(group.sources) - 1
+    repeats = group.repeat_count
     return (f"{article.source}\n{article.title[:500]}\n发布时间 {when}\n{label} {article.link}"
             f"\n关键词 {keywords}｜重复次数 {repeats}")
 
@@ -1106,6 +1164,26 @@ def diagnose_telegram(args, token, chat_id, topic_id=None):
     return 0
 
 
+def restore_whale_alert_history(candidates, records, delivered_events):
+    # Recover identities for messages sent before the structured Whale Alert rule existed.
+    # Match the old Telegram post URL exactly, then anchor the window to its original send entry.
+    whale_articles = [article for article, _ in candidates if article.whale_transaction]
+    if not whale_articles:
+        return
+    legacy_keys = {key: record for record in reversed(records) if "market_event" not in record
+                   for key in record["keys"]}
+    for article in sorted(whale_articles, key=lambda item: item.published):
+        event = whale_alert_transfer_fingerprint(article)
+        prior = legacy_keys.get(article_keys(article)[0])
+        if event and prior is not None and "market_event" not in prior:
+            event["published"] = prior.get("published", article.published)
+            earlier = delivered_events.setdefault(event["fingerprint"], [])
+            anchor = next((known for known in earlier if same_market_event(known, event)), None)
+            prior["market_event"] = anchor or event
+            if anchor is None:
+                earlier.append(event)
+
+
 def run(args, token, chat_id, topic_id=None):
     feeds, matches, backfill, age, limit, retention = read_config(args.config)
     now = int(time.time())
@@ -1171,13 +1249,15 @@ def run(args, token, chat_id, topic_id=None):
                 if keywords:
                     candidates.append((article, keywords))
 
+    restore_whale_alert_history(candidates, state["records"], delivered_events)
+
     if failed_sources:
         LOG.warning("订阅源读取失败｜配置序号 %s", "、".join(failed_sources),
                     extra={"public_summary": True})
     if not args.dry_run and json.dumps(state, sort_keys=True) != original:
         save_state(args.state, state)
     published_count, failed_count, repeats = 0, 0, 0
-    body_merges = body_history_skips = 0
+    body_merges = body_history_skips = whale_merges = 0
     event_merges, event_history_skips = Counter(), Counter()
     next_send = 0.0
     with requests.Session() as session:
@@ -1202,7 +1282,8 @@ def run(args, token, chat_id, topic_id=None):
             if args.dry_run:
                 LOG.info("预览｜%s", message.replace("\n", "｜"))
                 published_count += 1
-                repeats += len(group.sources) - 1
+                repeats += group.repeat_count
+                whale_merges += max(0, len(group.whale_posts) - 1)
                 body_merges += group.body_repeats
                 event_merges.update(group.market_repeats)
                 continue
@@ -1249,16 +1330,18 @@ def run(args, token, chat_id, topic_id=None):
                 save_state(args.state, state)
                 next_send = time.monotonic() + 1.0
                 published_count += 1
-                repeats += len(group.sources) - 1
+                repeats += group.repeat_count
+                whale_merges += max(0, len(group.whale_posts) - 1)
                 body_merges += group.body_repeats
                 event_merges.update(group.market_repeats)
                 LOG.info("已推送｜%s｜%s", article.source, article.title[:140])
 
     LOG.info("本轮结束｜可用订阅源 %d/%d｜%s %d｜合并跨源重复 %d｜正文合并 %d｜正文跨轮跳过 %d｜"
-             "价格事件合并 %d｜价格事件跨轮跳过 %d｜转账事件合并 %d｜转账事件跨轮跳过 %d｜推送异常 %d｜状态记录 %d",
+             "价格事件合并 %d｜价格事件跨轮跳过 %d｜转账事件合并 %d｜转账事件跨轮跳过 %d｜Whale Alert 合并 %d｜Whale Alert 跨轮跳过 %d｜推送异常 %d｜状态记录 %d",
              available, len(feeds), "预览" if args.dry_run else "已推送",
              published_count, repeats, body_merges, body_history_skips, event_merges["price"], event_history_skips["price"],
-             event_merges["transfer"], event_history_skips["transfer"], failed_count, len(state["records"]),
+             event_merges["transfer"], event_history_skips["transfer"], whale_merges,
+             event_history_skips["whale_alert_transfer"], failed_count, len(state["records"]),
              extra={"public_summary": True})
     return 1 if not available or failed_count or not cleanup_ok else 0
 
